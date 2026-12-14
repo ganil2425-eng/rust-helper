@@ -7,12 +7,13 @@ use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindow
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HWND_TOPMOST,
     KillTimer, LWA_ALPHA, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOSIZE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetLayeredWindowAttributes,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_DESTROY,
-    WM_ERASEBKGND, WM_NCCREATE, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    SWP_NOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_DESTROY, WM_ERASEBKGND,
+    WM_NCCREATE, WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
@@ -115,6 +116,11 @@ impl ToastWindow {
             st.visible = true;
         }
 
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) };
+        let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+        let px_w = (TOAST_W as f32 * scale).round() as i32;
+        let px_h = (TOAST_H as f32 * scale).round() as i32;
+
         let mut work = RECT::default();
         let _ = unsafe {
             SystemParametersInfoW(
@@ -124,8 +130,8 @@ impl ToastWindow {
                 SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
             )
         };
-        let x = work.left + ((work.right - work.left) - TOAST_W) / 2;
-        let y = work.bottom - TOAST_H - 72;
+        let x = work.left + ((work.right - work.left) - px_w) / 2;
+        let y = work.bottom - px_h - (72.0 * scale).round() as i32;
 
         unsafe {
             let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 235, LWA_ALPHA);
@@ -134,9 +140,9 @@ impl ToastWindow {
                 Some(HWND_TOPMOST),
                 x,
                 y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOACTIVATE,
+                px_w,
+                px_h,
+                SWP_NOACTIVATE,
             );
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             let _ = SetTimer(Some(self.hwnd), IDT_TOAST_TICK, 16, None);
@@ -221,6 +227,12 @@ unsafe extern "system" fn toast_wndproc(
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_SIZE => {
+            if let Ok(mut st) = unsafe { &*ptr }.try_borrow_mut() {
+                st.canvas.resize(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_PAINT => {
             let state = unsafe { &*ptr };
             invalidate_toast(hwnd, state);

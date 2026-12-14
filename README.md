@@ -43,6 +43,8 @@ A lightweight, pure-Rust, zero-runtime-dependency control tool for **ASUS TUF Ga
   - `src/ui/tray.rs`, `src/ui/toast.rs` & `src/ui/color_picker.rs`: `Shell_NotifyIconW` tray icon (`RH`) with live hover telemetry tooltip & `Show CPU / GPU Usage (%)` toggle, `WM_TASKBARCREATED` recovery, translucent fading Toast OSD, and native Direct2D Dark Mode RGB Color Picker with live keyboard preview
   - `src/ui/main_window.rs`: `Asus Helper`-style FX506HF Main Popup Card (CPU/GPU % telemetry + toggle, Performance Mode, 3-button GPU Mode, 60/144Hz Screen, TUF Keyboard with Dark RGB picker + Aura Speed + `0–3` Brightness Slider, Battery Slider + live Charging/Discharging watts, Startup with Task Scheduler + `HKCU\Run` fallback, Overlay, Quit — no Updates), `IDC_ARROW`/`IDC_HAND` cursors, on-demand 1000ms sensor timer + working-set trim on hide
 - [ ] **Phase 6 — Power/GPU Tuning Window, Extra Window & Software `Fn-Lock`**
+  - [x] `src/ui/power_window.rs`: `FX506HF` 2-tab (`CPU` + `GPU`) Tuning Window (`Silent/Balanced/Turbo` profiles, `Windows Power Mode`, 7-mode `CPU Boost`, `FX506HF Tuned` summary card, RTX 2050 Thermal Target `75–87°C` & Dynamic Boost `0–15W` sliders, D3cold-safe Core Clock Lock, `Apply Best Defaults` — no Fan Curve)
+  - [ ] `src/ui/extra_window.rs` & `src/input/mod.rs`: `FN+F2/F3/F4/C/V/NmEnt` keybinds, Backlight Awake/Sleep/Boot + timeouts, ASPM/Standby/Services/Clamshell, `FN-Lock` & WMI hotkeys
 - [ ] **Phase 7 — Click-Through Hardware Overlay & On-Demand ETW FPS**
 
 ---

@@ -44,6 +44,29 @@ pub fn mode_name(mode: i32) -> &'static str {
     }
 }
 
+pub fn windows_power_mode_name(val: i64) -> &'static str {
+    match val {
+        0 => "Best Power Efficiency",
+        1 => "Balanced",
+        2 => "Best Performance",
+        3 => "High Performance Plan",
+        _ => "Mode Default",
+    }
+}
+
+pub fn cpu_boost_name(val: u32) -> &'static str {
+    match val {
+        0 => "Disabled",
+        1 => "Enabled",
+        2 => "Aggressive",
+        3 => "Efficient Enabled",
+        4 => "Efficient Aggressive",
+        5 => "Aggressive at Guaranteed",
+        6 => "Efficient at Guaranteed",
+        _ => "Efficient Aggressive",
+    }
+}
+
 pub fn base_mode(mode: i32) -> u32 {
     match mode {
         1 => PERF_TURBO,
@@ -161,10 +184,25 @@ pub fn set_power_plan(plan: GUID) {
 }
 
 pub fn set_power_overlay(mode: i32) {
-    let overlay = match base_mode(mode) {
-        1 => OVERLAY_TURBO,
-        2 => OVERLAY_SILENT,
-        _ => OVERLAY_BALANCED,
+    let custom = AppConfig::global()
+        .lock()
+        .map(|cfg| cfg.get_i64(&format!("powermode_{mode}"), -1))
+        .unwrap_or(-1);
+
+    if custom == 3 {
+        set_power_plan(PLAN_HIGH_PERFORMANCE);
+        return;
+    }
+
+    let overlay = match custom {
+        0 => OVERLAY_SILENT,
+        1 => OVERLAY_BALANCED,
+        2 => OVERLAY_TURBO,
+        _ => match base_mode(mode) {
+            1 => OVERLAY_TURBO,
+            2 => OVERLAY_SILENT,
+            _ => OVERLAY_BALANCED,
+        },
     };
 
     set_power_plan(PLAN_BALANCED);

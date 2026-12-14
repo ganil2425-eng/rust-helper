@@ -7,13 +7,16 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::acpi::AcpiBackend;
-use crate::features::gpu::{self, GpuMode};
+use crate::config::AppConfig;
+use crate::features::gpu::{self, DgpuPowerState, GpuMode};
 use crate::features::nvidia::NvmlBackend;
 use crate::features::{battery, display, keyboard, modes};
 
 #[derive(Debug, Clone)]
 pub enum HwCommand {
     ApplyMode { mode: i32, generation: u64 },
+    ApplyPowerLimits { mode: i32 },
+    ApplyGpuClocks { max_mhz: u32 },
     SetBatteryLimit { limit: i64 },
     ToggleChargeFull,
     AutoScreen,
@@ -58,6 +61,29 @@ impl HardwareWorker {
                                 &gen_ref,
                                 generation,
                             );
+                            let max_mhz = AppConfig::global()
+                                .lock()
+                                .map(|c| c.get_i64(&format!("gpu_clock_limit_{mode}"), 0) as u32)
+                                .unwrap_or(0);
+                            if gpu::read_dgpu_power_state() == DgpuPowerState::ActiveD0 {
+                                if max_mhz > 0 {
+                                    let _ = nvml.set_locked_clocks(210, max_mhz);
+                                } else {
+                                    let _ = nvml.reset_locked_clocks();
+                                }
+                            }
+                        }
+                        HwCommand::ApplyPowerLimits { mode } => {
+                            modes::apply_power_limits(acpi.as_ref(), mode);
+                        }
+                        HwCommand::ApplyGpuClocks { max_mhz } => {
+                            if gpu::read_dgpu_power_state() == DgpuPowerState::ActiveD0 {
+                                if max_mhz > 0 {
+                                    let _ = nvml.set_locked_clocks(210, max_mhz);
+                                } else {
+                                    let _ = nvml.reset_locked_clocks();
+                                }
+                            }
                         }
                         HwCommand::SetBatteryLimit { limit } => {
                             let _ = battery::set_charge_limit(acpi.as_ref(), Some(limit));

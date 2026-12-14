@@ -13,7 +13,7 @@ use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::INFINITE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA,
@@ -48,6 +48,7 @@ use crate::ui::color_picker;
 use crate::ui::d2d::{
     AnimationEngine, D2dShared, HwndCanvas, draw_round_rect, draw_text, fill_round_rect,
 };
+use crate::ui::power_window::{PowerWindow, WM_APP_SYNC_FROM_CHILD};
 use crate::ui::theme::{current_theme, rgba};
 use crate::ui::toast::ToastWindow;
 use crate::ui::tray::{
@@ -90,6 +91,7 @@ struct MainState {
     anim: AnimationEngine,
     tray: Option<TrayController>,
     toast: Option<ToastWindow>,
+    power_win: Option<Rc<PowerWindow>>,
     power_watcher: Option<PowerWatcher>,
     acpi: Arc<dyn AcpiBackend>,
     nvml: Arc<dyn NvmlBackend>,
@@ -603,11 +605,7 @@ impl MainState {
             ActionId::PerfSilent => self.set_perf_mode(2, now),
             ActionId::PerfBalanced => self.set_perf_mode(0, now),
             ActionId::PerfTurbo => self.set_perf_mode(1, now),
-            ActionId::OpenPower => {
-                if let Some(ref t) = self.toast {
-                    t.show("Power Window (Phase 6)", 3);
-                }
-            }
+            ActionId::OpenPower => {}
             ActionId::GpuEco => self.set_gpu_mode(GpuMode::Eco, false),
             ActionId::GpuStandard => self.set_gpu_mode(GpuMode::Standard, false),
             ActionId::GpuOptimized => {
@@ -736,6 +734,9 @@ impl MainState {
         if let Some(ref t) = self.toast {
             t.show(modes::mode_name(mode), accent);
         }
+        if let Some(ref pw) = self.power_win {
+            pw.refresh_profile(mode);
+        }
     }
 
     fn set_gpu_mode(&mut self, mode: GpuMode, auto: bool) {
@@ -828,6 +829,7 @@ pub fn run_gui(
         anim: AnimationEngine::new(),
         tray: None,
         toast,
+        power_win: None,
         power_watcher: None,
         acpi,
         nvml,
@@ -913,6 +915,9 @@ pub fn run_gui(
         st.power_watcher = Some(PowerWatcher::register(hwnd));
         apply_dwm_style(hwnd, current_theme().dark);
         st.sync_from_hardware_and_config();
+        let shared_c = Rc::clone(&st.shared);
+        let max_hz = st.max_hz;
+        st.power_win = PowerWindow::create(hwnd, shared_c, &st.worker, max_hz).map(Rc::new);
     }
     if !start_minimized {
         show_popup(&state);
@@ -1011,8 +1016,9 @@ fn show_popup(state: &RefCell<MainState>) {
 }
 
 fn hide_popup(state: &RefCell<MainState>) {
-    let hwnd = {
+    let (hwnd, pwin) = {
         let mut st = state.borrow_mut();
+        let pw = st.power_win.clone();
         if !st.visible {
             return;
         }
@@ -1022,15 +1028,28 @@ fn hide_popup(state: &RefCell<MainState>) {
         st.hover_slider = false;
         st.hovered = None;
         st.canvas.drop_target();
-        st.hwnd
+        (st.hwnd, pw)
     };
 
+    if let Some(pw) = pwin {
+        pw.hide();
+    }
     unsafe {
         let _ = KillTimer(Some(hwnd), IDT_SENSOR);
         let _ = KillTimer(Some(hwnd), IDT_ANIM);
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
     win32::trim_working_set();
+}
+
+fn toggle_power_window(state: &RefCell<MainState>) {
+    let (hwnd, mode, pwin) = {
+        let st = state.borrow();
+        (st.hwnd, st.perf_mode, st.power_win.clone())
+    };
+    if let Some(pw) = pwin {
+        pw.toggle(hwnd, mode);
+    }
 }
 
 fn pick_keyboard_color(state: &RefCell<MainState>) {
@@ -1372,6 +1391,7 @@ unsafe extern "system" fn main_wndproc(
                     .send(HwCommand::SetTufBrightness { level: snapped });
                 st.rebuild_layout();
                 unsafe {
+                    SetCapture(hwnd);
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 return LRESULT(0);
@@ -1390,6 +1410,7 @@ unsafe extern "system" fn main_wndproc(
                     .start("bat_slider", snapped as f32, snapped as f32, 0, now);
                 st.rebuild_layout();
                 unsafe {
+                    SetCapture(hwnd);
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 return LRESULT(0);
@@ -1406,6 +1427,8 @@ unsafe extern "system" fn main_wndproc(
                     hide_popup(state);
                 } else if action == ActionId::KbColorPick {
                     pick_keyboard_color(state);
+                } else if action == ActionId::OpenPower {
+                    toggle_power_window(state);
                 } else {
                     state.borrow_mut().execute_action(action);
                 }
@@ -1427,6 +1450,7 @@ unsafe extern "system" fn main_wndproc(
         }
         WM_LBUTTONUP => {
             let mut st = state.borrow_mut();
+            let was_dragging = st.dragging_kb || st.dragging_battery;
             if st.dragging_kb {
                 st.dragging_kb = false;
                 let level = st.kb_brightness;
@@ -1446,6 +1470,11 @@ unsafe extern "system" fn main_wndproc(
                 st.worker.send(HwCommand::SetBatteryLimit { limit });
                 if let Some(ref t) = st.toast {
                     t.show(&format!("Charge Limit {limit}%"), 1);
+                }
+            }
+            if was_dragging {
+                unsafe {
+                    let _ = ReleaseCapture();
                 }
             }
             LRESULT(0)
@@ -1482,7 +1511,9 @@ unsafe extern "system" fn main_wndproc(
                     let Ok(mut st) = state.try_borrow_mut() else {
                         return LRESULT(0);
                     };
+                    let power_open = st.power_win.as_ref().is_some_and(|p| p.is_visible());
                     if !st.modal_open
+                        && !power_open
                         && st.visible
                         && !st.topmost
                         && now.saturating_sub(st.last_shown_ms) >= 250
@@ -1612,6 +1643,17 @@ unsafe extern "system" fn main_wndproc(
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
+            }
+            LRESULT(0)
+        }
+        WM_APP_SYNC_FROM_CHILD => {
+            let mut st = state.borrow_mut();
+            st.sync_from_hardware_and_config();
+            if let Some(ref t) = st.toast {
+                t.show("FX506HF Defaults Applied", 0);
+            }
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
             }
             LRESULT(0)
         }
