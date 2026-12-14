@@ -20,6 +20,7 @@ pub const MENU_BALANCED: usize = 1003;
 pub const MENU_TURBO: usize = 1004;
 pub const MENU_GPU_ECO: usize = 1005;
 pub const MENU_GPU_STANDARD: usize = 1006;
+pub const MENU_SHOW_USAGE: usize = 1007;
 pub const MENU_QUIT: usize = 1099;
 
 pub struct TrayController {
@@ -73,7 +74,7 @@ impl TrayController {
         self.add_or_update(tooltip);
     }
 
-    pub fn show_context_menu_for(hwnd: HWND, current_mode: i32, is_eco: bool) {
+    pub fn show_context_menu_for(hwnd: HWND, current_mode: i32, is_eco: bool, show_usage: bool) {
         let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
             return;
         };
@@ -135,6 +136,13 @@ impl TrayController {
                 MF_STRING | if !is_eco { MF_CHECKED } else { MF_UNCHECKED },
                 MENU_GPU_STANDARD,
                 w!("GPU: Standard"),
+            );
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING | if show_usage { MF_CHECKED } else { MF_UNCHECKED },
+                MENU_SHOW_USAGE,
+                w!("Show CPU / GPU Usage (%)"),
             );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit"));

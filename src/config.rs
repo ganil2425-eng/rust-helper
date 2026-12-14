@@ -178,6 +178,7 @@ impl AppConfig {
             ("charge_limit", 80),
             ("gpu_auto", 1),
             ("screen_auto", 1),
+            ("show_usage", 1),
             // i5-11400H boost tuning: 4=Efficient Aggressive (Balanced), 2=Aggressive (Turbo), 0=Disabled (Silent)
             ("auto_boost_0", 4),
             ("auto_boost_1", 2),

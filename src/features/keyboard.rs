@@ -54,14 +54,29 @@ impl AuraSpeed {
             _ => Self::Normal,
         }
     }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Slow => "Slow",
+            Self::Normal => "Med",
+            Self::Fast => "Fast",
+        }
+    }
 }
 
 pub fn set_brightness(acpi: &dyn AcpiBackend, level: u8) -> u8 {
     let clamped = level.min(3);
+    let prev = AppConfig::global()
+        .lock()
+        .map(|c| c.get_i64("keyboard_brightness", 3))
+        .unwrap_or(3);
     let _ = acpi.tuf_kb_brightness(clamped);
     if let Ok(mut cfg) = AppConfig::global().lock() {
         cfg.set_i64("keyboard_brightness", i64::from(clamped));
         let _ = cfg.flush();
+    }
+    if prev == 0 && clamped > 0 {
+        apply_rgb_from_config(acpi);
     }
     clamped
 }

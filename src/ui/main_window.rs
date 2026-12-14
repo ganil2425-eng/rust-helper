@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute,
@@ -11,6 +11,9 @@ use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::INFINITE;
+use windows::Win32::UI::Controls::Dialogs::{
+    CC_ANYCOLOR, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW,
+};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
@@ -33,7 +36,7 @@ use crate::acpi::AcpiBackend;
 use crate::acpi::constants::{FX506HF_FAN_MAX_CPU, FX506HF_FAN_MAX_GPU};
 use crate::config::AppConfig;
 use crate::features::gpu::{self, GpuMode};
-use crate::features::keyboard::AuraMode;
+use crate::features::keyboard::{AuraMode, AuraSpeed};
 use crate::features::nvidia::NvmlBackend;
 use crate::features::sensors::{self, CpuUsageTracker, SensorSnapshot};
 use crate::features::{battery, clamshell, display, modes};
@@ -49,8 +52,8 @@ use crate::ui::d2d::{
 use crate::ui::theme::{current_theme, rgba};
 use crate::ui::toast::ToastWindow;
 use crate::ui::tray::{
-    MENU_BALANCED, MENU_GPU_ECO, MENU_GPU_STANDARD, MENU_OPEN, MENU_QUIT, MENU_SILENT, MENU_TURBO,
-    TrayController, WM_APP_TRAY,
+    MENU_BALANCED, MENU_GPU_ECO, MENU_GPU_STANDARD, MENU_OPEN, MENU_QUIT, MENU_SHOW_USAGE,
+    MENU_SILENT, MENU_TURBO, TrayController, WM_APP_TRAY,
 };
 use crate::ui::widgets::{ActionId, ButtonItem, RectF, SliderItem, draw_button, draw_slider};
 use crate::worker::{HardwareWorker, HwCommand};
@@ -63,18 +66,8 @@ const IDT_SENSOR: usize = 101;
 const IDT_ANIM: usize = 102;
 
 const CARD_DIP_W: f32 = 420.0;
-const CARD_DIP_H: f32 = 556.0;
+const CARD_DIP_H: f32 = 584.0;
 const BATTERY_STEPS: [i64; 6] = [60, 65, 70, 75, 80, 100];
-
-const KB_PRESET_COLORS: [u32; 7] = [
-    0x00FF_FFFF, // White
-    0x0016_96F2, // Blue
-    0x0010_D291, // Eco Green
-    0x00FF_4757, // Turbo Red
-    0x00F5_9E0B, // Amber
-    0x0000_E5FF, // Cyan
-    0x00A8_55F7, // Purple
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RectI {
@@ -116,12 +109,15 @@ struct MainState {
     screen_hz: u32,
     max_hz: u32,
     kb_mode: AuraMode,
+    kb_speed: i64,
     kb_brightness: u8,
     kb_color: u32,
     charge_limit: i64,
     charge_full: bool,
     startup_enabled: bool,
+    show_usage: bool,
     topmost: bool,
+    modal_open: bool,
     buttons: Vec<ButtonItem>,
     battery_slider: SliderItem,
     header_rect: RectF,
@@ -141,10 +137,12 @@ impl MainState {
             self.gpu_auto = cfg.get_bool("gpu_auto");
             self.screen_auto = cfg.get_bool("screen_auto");
             self.kb_mode = AuraMode::from_i64(cfg.get_i64("aura_mode", 0));
+            self.kb_speed = cfg.get_i64("aura_speed", 1).clamp(0, 2);
             self.kb_brightness = cfg.get_i64("keyboard_brightness", 3).clamp(0, 3) as u8;
             self.kb_color = cfg.get_i64("aura_color", 0x00FF_FFFF) as u32;
             self.charge_limit = cfg.get_i64("charge_limit", 80);
             self.charge_full = cfg.get_bool("charge_full");
+            self.show_usage = cfg.get_i64("show_usage", 1) != 0;
             self.topmost = cfg.get_bool("topmost");
         }
         self.gpu_mode = gpu_mode;
@@ -216,9 +214,9 @@ impl MainState {
             });
         }
 
-        // Card 2: GPU Mode
+        // Card 2: GPU Mode (3 balanced buttons; Stop GPU Apps is in Extra)
         let c2_y = c1_y + c1_h + 10.0;
-        let c2_h = 88.0;
+        let c2_h = 80.0;
         let gpu_title = match (self.gpu_auto, self.gpu_mode) {
             (true, GpuMode::Eco) => "GPU Mode: Optimized (Eco)",
             (true, GpuMode::Standard) => "GPU Mode: Optimized (Std)",
@@ -230,7 +228,7 @@ impl MainState {
             gpu_title.into(),
             gpu_line,
         ));
-        let bw4_gpu = (inner_w - 20.0 - 24.0) / 4.0;
+        let bw3_gpu = (inner_w - 20.0 - 16.0) / 3.0;
         let b2_y = c2_y + 32.0;
         let gpu_specs = [
             (
@@ -251,17 +249,11 @@ impl MainState {
                 self.gpu_auto,
                 theme.accent_eco,
             ),
-            (
-                ActionId::StopGpuApps,
-                "Stop Apps",
-                false,
-                theme.accent_turbo,
-            ),
         ];
         for (i, (id, label, active, accent)) in gpu_specs.into_iter().enumerate() {
             self.buttons.push(ButtonItem {
                 id,
-                rect: RectF::new(pad + 10.0 + i as f32 * (bw4_gpu + 8.0), b2_y, bw4_gpu, 44.0),
+                rect: RectF::new(pad + 10.0 + i as f32 * (bw3_gpu + 8.0), b2_y, bw3_gpu, 36.0),
                 label: label.into(),
                 subtitle: None,
                 active,
@@ -305,25 +297,31 @@ impl MainState {
             });
         }
 
-        // Card 4: Laptop Keyboard
+        // Card 4: Laptop Keyboard (Mode / RGB Picker / Speed / Extra + 4-level Brightness bar)
         let c4_y = c3_y + c3_h + 10.0;
-        let c4_h = 80.0;
+        let c4_h = 114.0;
+        let bright_label = match self.kb_brightness {
+            0 => "Backlight: Off (0/3)",
+            1 => "Backlight: Low (1/3)",
+            2 => "Backlight: Med (2/3)",
+            _ => "Backlight: High (3/3)",
+        };
         self.cards.push((
             RectF::new(pad, c4_y, inner_w, c4_h),
             "Laptop Keyboard".into(),
-            format!("Backlight: {}/3", self.kb_brightness),
+            bright_label.into(),
         ));
         let b4_y = c4_y + 32.0;
         let kb_x = pad + 10.0;
         let swatch = packed_rgb_to_d2d(self.kb_color);
         let kb_w_mode = 104.0;
-        let kb_w_step = 42.0;
-        let kb_w_color = 88.0;
-        let kb_w_extra = inner_w - 20.0 - kb_w_mode - kb_w_step * 2.0 - kb_w_color - 32.0;
+        let kb_w_color = 94.0;
+        let kb_w_speed = 86.0;
+        let kb_w_extra = inner_w - 20.0 - kb_w_mode - kb_w_color - kb_w_speed - 24.0;
 
         self.buttons.push(ButtonItem {
             id: ActionId::KbModeCycle,
-            rect: RectF::new(kb_x, b4_y, kb_w_mode, 36.0),
+            rect: RectF::new(kb_x, b4_y, kb_w_mode, 34.0),
             label: self.kb_mode.name().into(),
             subtitle: None,
             active: false,
@@ -331,31 +329,8 @@ impl MainState {
             swatch: None,
         });
         self.buttons.push(ButtonItem {
-            id: ActionId::KbBrightnessDown,
-            rect: RectF::new(kb_x + kb_w_mode + 8.0, b4_y, kb_w_step, 36.0),
-            label: "-".into(),
-            subtitle: None,
-            active: false,
-            accent: theme.accent_standard,
-            swatch: None,
-        });
-        self.buttons.push(ButtonItem {
-            id: ActionId::KbBrightnessUp,
-            rect: RectF::new(kb_x + kb_w_mode + kb_w_step + 16.0, b4_y, kb_w_step, 36.0),
-            label: "+".into(),
-            subtitle: None,
-            active: false,
-            accent: theme.accent_standard,
-            swatch: None,
-        });
-        self.buttons.push(ButtonItem {
-            id: ActionId::KbColorCycle,
-            rect: RectF::new(
-                kb_x + kb_w_mode + kb_w_step * 2.0 + 24.0,
-                b4_y,
-                kb_w_color,
-                36.0,
-            ),
+            id: ActionId::KbColorPick,
+            rect: RectF::new(kb_x + kb_w_mode + 8.0, b4_y, kb_w_color, 34.0),
             label: "Color".into(),
             subtitle: None,
             active: false,
@@ -363,12 +338,21 @@ impl MainState {
             swatch: Some(swatch),
         });
         self.buttons.push(ButtonItem {
+            id: ActionId::KbSpeedCycle,
+            rect: RectF::new(kb_x + kb_w_mode + kb_w_color + 16.0, b4_y, kb_w_speed, 34.0),
+            label: format!("Speed: {}", AuraSpeed::from_i64(self.kb_speed).name()),
+            subtitle: None,
+            active: false,
+            accent: theme.accent_standard,
+            swatch: None,
+        });
+        self.buttons.push(ButtonItem {
             id: ActionId::OpenExtra,
             rect: RectF::new(
-                kb_x + kb_w_mode + kb_w_step * 2.0 + kb_w_color + 32.0,
+                kb_x + kb_w_mode + kb_w_color + kb_w_speed + 24.0,
                 b4_y,
                 kb_w_extra,
-                36.0,
+                34.0,
             ),
             label: "Extra".into(),
             subtitle: None,
@@ -376,6 +360,26 @@ impl MainState {
             accent: theme.accent_custom,
             swatch: None,
         });
+
+        let b4_y2 = c4_y + 72.0;
+        let bw4_kb = (inner_w - 20.0 - 24.0) / 4.0;
+        let bright_specs = [
+            (ActionId::KbBright0, "Off", 0u8),
+            (ActionId::KbBright1, "Low", 1u8),
+            (ActionId::KbBright2, "Med", 2u8),
+            (ActionId::KbBright3, "High", 3u8),
+        ];
+        for (i, (id, label, lvl)) in bright_specs.into_iter().enumerate() {
+            self.buttons.push(ButtonItem {
+                id,
+                rect: RectF::new(kb_x + i as f32 * (bw4_kb + 8.0), b4_y2, bw4_kb, 30.0),
+                label: label.into(),
+                subtitle: None,
+                active: self.kb_brightness == lvl,
+                accent: theme.accent_standard,
+                swatch: None,
+            });
+        }
 
         // Card 5: Battery Charge Limit
         let c5_y = c4_y + c4_h + 10.0;
@@ -464,17 +468,32 @@ impl MainState {
         let Some(ref s) = self.sensors else {
             return ("CPU: --".into(), "GPU: --".into(), String::new());
         };
+        let cpu_pct = if self.show_usage {
+            s.cpu_usage_pct
+                .map(|p| format!("{p}% · "))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let cpu_t = s
             .cpu_temp_c
             .map(|c| format!("{:.0}°C", c))
             .unwrap_or_else(|| "--".into());
         let cpu_f = sensors::format_fan_speed(s.cpu_fan_raw, FX506HF_FAN_MAX_CPU, true)
             .unwrap_or_else(|| "0 RPM".into());
-        let cpu_line = format!("CPU: {cpu_t} · {cpu_f}");
+        let cpu_line = format!("CPU {cpu_pct}{cpu_t} · {cpu_f}");
 
         let gpu_line = if s.gpu.asleep {
             "GPU: Asleep".into()
         } else {
+            let gp = if self.show_usage {
+                s.gpu
+                    .gpu_util_pct
+                    .map(|p| format!("{p}% · "))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             let gt = s
                 .gpu
                 .temp_c
@@ -482,7 +501,7 @@ impl MainState {
                 .unwrap_or_else(|| "--".into());
             let gf = sensors::format_fan_speed(s.gpu_fan_raw, FX506HF_FAN_MAX_GPU, true)
                 .unwrap_or_else(|| "0 RPM".into());
-            format!("GPU: {gt} · {gf}")
+            format!("GPU {gp}{gt} · {gf}")
         };
 
         let bat_pct = s
@@ -574,21 +593,23 @@ impl MainState {
                     t.show(next.name(), 1);
                 }
             }
-            ActionId::KbBrightnessDown => self.step_kb_brightness(-1),
-            ActionId::KbBrightnessUp => self.step_kb_brightness(1),
-            ActionId::KbColorCycle => {
-                let idx = KB_PRESET_COLORS
-                    .iter()
-                    .position(|&c| c == self.kb_color)
-                    .map(|i| (i + 1) % KB_PRESET_COLORS.len())
-                    .unwrap_or(0);
-                self.kb_color = KB_PRESET_COLORS[idx];
+            ActionId::KbSpeedCycle => {
+                let next = (self.kb_speed + 1) % 3;
+                self.kb_speed = next;
                 if let Ok(mut cfg) = AppConfig::global().lock() {
-                    cfg.set_i64("aura_color", i64::from(self.kb_color));
+                    cfg.set_i64("aura_speed", next);
                     let _ = cfg.flush();
                 }
                 self.worker.send(HwCommand::ApplyTufRgb);
+                if let Some(ref t) = self.toast {
+                    t.show(&format!("Speed: {}", AuraSpeed::from_i64(next).name()), 1);
+                }
             }
+            ActionId::KbColorPick => {}
+            ActionId::KbBright0 => self.set_kb_brightness(0),
+            ActionId::KbBright1 => self.set_kb_brightness(1),
+            ActionId::KbBright2 => self.set_kb_brightness(2),
+            ActionId::KbBright3 => self.set_kb_brightness(3),
             ActionId::OpenExtra => {
                 if let Some(ref t) = self.toast {
                     t.show("Extra Window (Phase 6)", 3);
@@ -614,7 +635,19 @@ impl MainState {
             ActionId::ToggleStartup => {
                 let next = !self.startup_enabled;
                 if startup::set_scheduled(next) {
-                    self.startup_enabled = next;
+                    self.startup_enabled = startup::is_scheduled();
+                    if let Some(ref t) = self.toast {
+                        t.show(
+                            if self.startup_enabled {
+                                "Run on Startup: On"
+                            } else {
+                                "Run on Startup: Off"
+                            },
+                            if self.startup_enabled { 0 } else { 1 },
+                        );
+                    }
+                } else if let Some(ref t) = self.toast {
+                    t.show("Startup update failed", 2);
                 }
             }
             ActionId::OpenOverlay => {
@@ -678,13 +711,19 @@ impl MainState {
         }
     }
 
-    fn step_kb_brightness(&mut self, delta: i8) {
-        let next = (i16::from(self.kb_brightness) + i16::from(delta)).clamp(0, 3) as u8;
-        self.kb_brightness = next;
+    fn set_kb_brightness(&mut self, level: u8) {
+        let clamped = level.min(3);
+        self.kb_brightness = clamped;
         self.worker
-            .send(HwCommand::SetTufBrightness { level: next });
+            .send(HwCommand::SetTufBrightness { level: clamped });
         if let Some(ref t) = self.toast {
-            t.show(&format!("Keyboard {next}/3"), 1);
+            let label = match clamped {
+                0 => "Keyboard Off (0/3)",
+                1 => "Keyboard Low (1/3)",
+                2 => "Keyboard Med (2/3)",
+                _ => "Keyboard High (3/3)",
+            };
+            t.show(label, 1);
         }
     }
 }
@@ -763,12 +802,15 @@ pub fn run_gui(
         screen_hz: 144,
         max_hz: 144,
         kb_mode: AuraMode::Static,
+        kb_speed: 1,
         kb_brightness: 3,
         kb_color: 0x00FF_FFFF,
         charge_limit: 80,
         charge_full: false,
         startup_enabled: false,
+        show_usage: true,
         topmost: false,
+        modal_open: false,
         buttons: Vec::new(),
         battery_slider: SliderItem {
             rect: RectF::new(0.0, 0.0, 100.0, 20.0),
@@ -792,7 +834,7 @@ pub fn run_gui(
             0,
             0,
             420,
-            556,
+            584,
             None,
             None,
             Some(hinst.into()),
@@ -930,6 +972,72 @@ fn hide_popup(state: &RefCell<MainState>) {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
     win32::trim_working_set();
+}
+
+fn pick_keyboard_color(state: &RefCell<MainState>) {
+    let (hwnd, current_rgb) = {
+        let mut st = state.borrow_mut();
+        st.modal_open = true;
+        (st.hwnd, st.kb_color)
+    };
+
+    let init_ref = COLORREF(
+        ((current_rgb & 0xFF) << 16) | (current_rgb & 0xFF00) | ((current_rgb >> 16) & 0xFF),
+    );
+    let mut cust_colors: [COLORREF; 16] = [
+        COLORREF(0x00FF_FFFF),
+        COLORREF(0x00F2_9616),
+        COLORREF(0x0091_D210),
+        COLORREF(0x0057_47FF),
+        COLORREF(0x000B_9EF5),
+        COLORREF(0x00FF_E500),
+        COLORREF(0x00F7_55A8),
+        COLORREF(0x0080_00FF),
+        COLORREF(0x00FF_8000),
+        COLORREF(0x0000_FF80),
+        COLORREF(0x0000_80FF),
+        COLORREF(0x00FF_FF80),
+        COLORREF(0x00C0_C0C0),
+        COLORREF(0x0080_8080),
+        COLORREF(0x0040_4040),
+        COLORREF(0x0000_0000),
+    ];
+
+    let mut cc = CHOOSECOLORW {
+        lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+        hwndOwner: hwnd,
+        rgbResult: init_ref,
+        lpCustColors: cust_colors.as_mut_ptr(),
+        Flags: CC_RGBINIT | CC_FULLOPEN | CC_ANYCOLOR,
+        ..Default::default()
+    };
+
+    let picked = unsafe { ChooseColorW(&raw mut cc) }.as_bool().then(|| {
+        let cr = cc.rgbResult.0;
+        ((cr & 0xFF) << 16) | (cr & 0xFF00) | ((cr >> 16) & 0xFF)
+    });
+
+    {
+        let mut st = state.borrow_mut();
+        st.modal_open = false;
+        if let Some(rgb) = picked {
+            st.kb_color = rgb;
+            if let Ok(mut cfg) = AppConfig::global().lock() {
+                cfg.set_i64("aura_color", i64::from(rgb));
+                let _ = cfg.flush();
+            }
+            st.worker.send(HwCommand::ApplyTufRgb);
+            if let Some(ref t) = st.toast {
+                t.show("Keyboard Color Updated", 1);
+            }
+            st.rebuild_layout();
+        }
+    }
+
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
 }
 
 fn apply_dwm_style(hwnd: HWND, dark: bool) {
@@ -1189,6 +1297,8 @@ unsafe extern "system" fn main_wndproc(
             if let Some(action) = hit_btn {
                 if action == ActionId::CloseWindow {
                     hide_popup(state);
+                } else if action == ActionId::KbColorPick {
+                    pick_keyboard_color(state);
                 } else {
                     state.borrow_mut().execute_action(action);
                 }
@@ -1252,7 +1362,11 @@ unsafe extern "system" fn main_wndproc(
                     let Ok(mut st) = state.try_borrow_mut() else {
                         return LRESULT(0);
                     };
-                    if st.visible && !st.topmost && now.saturating_sub(st.last_shown_ms) >= 250 {
+                    if !st.modal_open
+                        && st.visible
+                        && !st.topmost
+                        && now.saturating_sub(st.last_shown_ms) >= 250
+                    {
                         st.last_lost_focus_ms = now;
                         true
                     } else {
@@ -1325,12 +1439,16 @@ unsafe extern "system" fn main_wndproc(
                     show_popup(state);
                 }
             } else if mouse_msg == WM_RBUTTONUP {
-                let menu_args = state
-                    .try_borrow()
-                    .ok()
-                    .map(|st| (st.hwnd, st.perf_mode, st.gpu_mode == GpuMode::Eco));
-                if let Some((menu_hwnd, mode, eco)) = menu_args {
-                    TrayController::show_context_menu_for(menu_hwnd, mode, eco);
+                let menu_args = state.try_borrow().ok().map(|st| {
+                    (
+                        st.hwnd,
+                        st.perf_mode,
+                        st.gpu_mode == GpuMode::Eco,
+                        st.show_usage,
+                    )
+                });
+                if let Some((menu_hwnd, mode, eco, usage)) = menu_args {
+                    TrayController::show_context_menu_for(menu_hwnd, mode, eco, usage);
                 }
             }
             LRESULT(0)
@@ -1349,10 +1467,32 @@ unsafe extern "system" fn main_wndproc(
                 MENU_TURBO => st.set_perf_mode(1, now),
                 MENU_GPU_ECO => st.set_gpu_mode(GpuMode::Eco, false),
                 MENU_GPU_STANDARD => st.set_gpu_mode(GpuMode::Standard, false),
+                MENU_SHOW_USAGE => {
+                    st.show_usage = !st.show_usage;
+                    if let Ok(mut cfg) = AppConfig::global().lock() {
+                        cfg.set_i64("show_usage", i64::from(st.show_usage));
+                        let _ = cfg.flush();
+                    }
+                    if let Some(ref t) = st.toast {
+                        t.show(
+                            if st.show_usage {
+                                "CPU/GPU Usage %: On"
+                            } else {
+                                "CPU/GPU Usage %: Off"
+                            },
+                            1,
+                        );
+                    }
+                }
                 MENU_QUIT => unsafe { PostQuitMessage(0) },
                 _ => {}
             }
             st.rebuild_layout();
+            if st.visible {
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
             LRESULT(0)
         }
         WM_DESTROY => {

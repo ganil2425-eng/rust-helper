@@ -41,7 +41,7 @@ A lightweight, pure-Rust, zero-runtime-dependency control tool for **ASUS TUF Ga
   - `src/ui/theme.rs` & `src/ui/d2d.rs`: Dark/Light theme (`AppsUseLightTheme` auto-detect), single-brush Direct2D/DirectWrite renderer, on-demand 60fps cubic ease-out `AnimationEngine` (0% CPU when idle)
   - `src/ui/widgets.rs`: Single-source DPI-scaled layout & hit-testing, battery slider snapping (`60/65/70/75/80/100`)
   - `src/ui/tray.rs` & `src/ui/toast.rs`: `Shell_NotifyIconW` tray icon (`RH`), `WM_TASKBARCREATED` recovery, native `HMENU` context menu, translucent fading Toast OSD pill
-  - `src/ui/main_window.rs`: `Asus Helper`-style FX506HF Main Popup Card (Performance Mode, GPU Mode, 60/144Hz Screen, TUF Keyboard, Battery Slider, Startup, Overlay, Quit — no Updates), on-demand 1000ms sensor timer + working-set trim on hide
+  - `src/ui/main_window.rs`: `Asus Helper`-style FX506HF Main Popup Card (CPU/GPU % telemetry, Performance Mode, 3-button GPU Mode, 60/144Hz Screen, TUF Keyboard with `ChooseColorW` RGB picker + Aura Speed + `Off/Low/Med/High` brightness, Battery Slider, Startup with Task Scheduler + `HKCU\Run` fallback, Overlay, Quit — no Updates), on-demand 1000ms sensor timer + working-set trim on hide
 - [ ] **Phase 6 — Power/GPU Tuning Window, Extra Window & Software `Fn-Lock`**
 - [ ] **Phase 7 — Click-Through Hardware Overlay & On-Demand ETW FPS**
 
