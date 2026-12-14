@@ -1,4 +1,4 @@
-#![allow(dead_code)] // Full command set consumed in Phases 3-6
+#![allow(dead_code)] // Full command set consumed in Phases 4-6
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,13 +7,16 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::acpi::AcpiBackend;
-use crate::acpi::constants::{BATTERY_LIMIT, GPU_ECO_ROG, PERFORMANCE_MODE};
-use crate::log;
+use crate::acpi::constants::GPU_ECO_ROG;
+use crate::features::{battery, display, modes};
 
 #[derive(Debug, Clone)]
 pub enum HwCommand {
-    ApplyMode { mode: u32, generation: u64 },
-    SetBatteryLimit { limit: u8 },
+    ApplyMode { mode: i32, generation: u64 },
+    SetBatteryLimit { limit: i64 },
+    ToggleChargeFull,
+    AutoScreen,
+    SetRefreshRate { hz: u32 },
     SetGpuEco { eco: u8 },
     SetTufBrightness { level: u8 },
     SetTufRgb { mode: u8, rgb: [u8; 3], speed: u8 },
@@ -46,15 +49,26 @@ impl HardwareWorker {
                             if !is_gen_current(&gen_ref, generation) {
                                 continue;
                             }
-                            let _ = acpi.device_set(PERFORMANCE_MODE, mode, Some("Mode"));
-                            if !cancellable_sleep_ms(100, &gen_ref, generation) {
-                                continue;
-                            }
-                            log::write_line(&format!("Mode {mode} settle complete"));
+                            modes::apply_performance_mode(
+                                acpi.as_ref(),
+                                mode,
+                                &gen_ref,
+                                generation,
+                            );
                         }
                         HwCommand::SetBatteryLimit { limit } => {
-                            let clamped = u32::from(limit.clamp(60, 100));
-                            let _ = acpi.device_set(BATTERY_LIMIT, clamped, Some("BatteryLimit"));
+                            let _ = battery::set_charge_limit(acpi.as_ref(), Some(limit));
+                        }
+                        HwCommand::ToggleChargeFull => {
+                            let _ = battery::toggle_charge_full(acpi.as_ref());
+                        }
+                        HwCommand::AutoScreen => {
+                            display::auto_screen();
+                        }
+                        HwCommand::SetRefreshRate { hz } => {
+                            if let Some(panel) = display::find_laptop_screen() {
+                                let _ = display::set_refresh_rate(&panel, hz);
+                            }
                         }
                         HwCommand::SetGpuEco { eco } => {
                             let _ = acpi.device_set(GPU_ECO_ROG, u32::from(eco), Some("GPUEco"));
@@ -85,7 +99,7 @@ impl HardwareWorker {
         let _ = self.tx.send(cmd);
     }
 
-    pub fn send_mode(&self, mode: u32) -> u64 {
+    pub fn send_mode(&self, mode: i32) -> u64 {
         let generation = self.next_generation();
         self.send(HwCommand::ApplyMode { mode, generation });
         generation
@@ -128,6 +142,7 @@ pub fn cancellable_sleep_ms(total_ms: u64, counter: &AtomicU64, my_gen: u64) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acpi::constants::PERFORMANCE_MODE;
     use crate::acpi::mock::MockAcpi;
 
     #[test]

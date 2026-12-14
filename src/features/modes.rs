@@ -14,18 +14,18 @@ use windows::core::{GUID, PCSTR, w};
 
 use crate::acpi::AcpiBackend;
 use crate::acpi::constants::{
-    FX506HF_MAX_GPU_BOOST, FX506HF_MAX_GPU_TEMP, FX506HF_MAX_TOTAL_WATTS,
-    FX506HF_MIN_GPU_TEMP, FX506HF_MIN_TOTAL_WATTS, PERF_BALANCED, PERF_SILENT, PERF_TURBO,
-    PERFORMANCE_MODE, PPT_APU_A0, PPT_APU_A3, PPT_APU_C1, PPT_GPU_C0, PPT_GPU_C2,
+    FX506HF_MAX_GPU_BOOST, FX506HF_MAX_GPU_TEMP, FX506HF_MAX_TOTAL_WATTS, FX506HF_MIN_GPU_TEMP,
+    FX506HF_MIN_TOTAL_WATTS, PERF_BALANCED, PERF_SILENT, PERF_TURBO, PERFORMANCE_MODE, PPT_APU_A0,
+    PPT_APU_A3, PPT_APU_C1, PPT_GPU_C0, PPT_GPU_C2,
 };
 use crate::config::AppConfig;
 use crate::log;
 use crate::worker::cancellable_sleep_ms;
 
 // 54533251-82BE-4824-96C1-47B60B740D00
-pub const GUID_CPU_SUBGROUP: GUID = GUID::from_u128(0x54533251_82be_4824_96c1_47b60b740d00);
+pub static GUID_CPU_SUBGROUP: GUID = GUID::from_u128(0x54533251_82be_4824_96c1_47b60b740d00);
 // BE337238-0D82-4146-A960-4F3749D470C7
-pub const GUID_CPU_BOOST: GUID = GUID::from_u128(0xbe337238_0d82_4146_a960_4f3749d470c7);
+pub static GUID_CPU_BOOST: GUID = GUID::from_u128(0xbe337238_0d82_4146_a960_4f3749d470c7);
 
 // Windows Power Plans
 pub const PLAN_BALANCED: GUID = GUID::from_u128(0x381b4222_f694_41f0_9685_ff5bb260df2e);
@@ -169,9 +169,9 @@ pub fn set_power_overlay(mode: i32) {
 
     set_power_plan(PLAN_BALANCED);
 
-    let Ok(module) = (unsafe {
-        LoadLibraryExW(w!("powrprof.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
-    }) else {
+    let Ok(module) =
+        (unsafe { LoadLibraryExW(w!("powrprof.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) })
+    else {
         return;
     };
 
