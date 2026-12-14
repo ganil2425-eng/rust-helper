@@ -1,0 +1,46 @@
+# Rust Helper (`FX506HF`)
+
+A lightweight, pure-Rust, zero-runtime-dependency control tool for **ASUS TUF Gaming F15 (`FX506HF` — Intel Core i5-11400H + NVIDIA GeForce RTX 2050 70W)**, inspired by `Asus Helper` (`G-Helper`).
+
+> **Why Pure Rust?**  
+> Compiles to a single standalone native `x64` executable (`RustHelper.exe`) with static MSVC CRT — no `.NET Desktop Runtime`, no `WebView2`, no background runtime bloat, 0% idle CPU, and minimal RAM usage.
+
+---
+
+## Architecture & Design
+
+- **Design Spec:** [docs/superpowers/specs/2026-12-14-rust-helper-design.md](docs/superpowers/specs/2026-12-14-rust-helper-design.md)
+- **Implementation Plan:** [docs/superpowers/plans/2026-12-14-rust-helper.md](docs/superpowers/plans/2026-12-14-rust-helper.md)
+- **Dependencies:** Strictly limited to `windows`, `serde`, and `serde_json` (plus dynamic `System32\nvml.dll` loaded only when the RTX 2050 is awake).
+- **ACPI Interface:** Uses Windows' signed `\\.\ATKACPI` driver (no custom kernel drivers; anti-cheat safe).
+
+---
+
+## Step-by-Step Build Progress
+
+- [x] **Phase 1 — Skeleton, CI & Platform Core**
+  - Minimal `Cargo.toml` + static CRT (`+crt-static`) + `PerMonitorV2` `asInvoker` manifest + embedded icon
+  - GitHub Actions CI ([build.yml](.github/workflows/build.yml)) & Release ([release.yml](.github/workflows/release.yml))
+  - Hardened ring-buffer logger (`src/log.rs`): 30 pinned startup lines + 400-line rolling buffer + 512 KB cap if `file_log` enabled
+  - Atomic `AppConfig` (`src/config.rs`): symlink/reparse-point rejection, lenient JSON recovery, `.tmp` atomic replace, `FX506HF` defaults, `ProgramData` admin-ACL mirror
+  - Win32 RAII helpers, single-instance lock, power/lid event decoder, Task Scheduler COM startup, ASUS service SCM helpers
+- [x] **Phase 2 — `\\.\ATKACPI` IOCTL, Hardware Worker & WMI Events**
+  - `src/acpi/constants.rs` & `src/acpi/mod.rs`: Safe `\\.\ATKACPI` IOCTL `0x0022240C` (`DSTS`/`DEVS`/`INIT`), 3x retry, `support_cache`, TUF RGB & battery discharge decoders, trait-based `MockAcpi` tests
+  - `src/acpi/wmi_events.rs`: Zero-polling COM `root\wmi` `AsusAtkWmiEvent` listener thread
+  - `src/worker.rs`: Serialized `HardwareWorker` with `AtomicU64` generation-token cancellation (rapid mode switches cancel stale delays)
+  - `RustHelper.exe --diag`: Safe read-only CLI probe for `FX506HF` temps, fan RPM, Eco flag, battery limit, and fan-curve support
+- [ ] **Phase 3 — Performance Modes, Battery Limit & Display Refresh (`60/144Hz`)**
+- [ ] **Phase 4 — D3cold-Safe GPU Control (`Eco/Standard/Optimized`) & TUF ACPI RGB**
+- [ ] **Phase 5 — Tray Icon, Direct2D Main Popup Card & Toast OSD**
+- [ ] **Phase 6 — Power/GPU Tuning Window, Extra Window & Software `Fn-Lock`**
+- [ ] **Phase 7 — Click-Through Hardware Overlay & On-Demand ETW FPS**
+
+---
+
+## Build on GitHub Actions
+
+This repository compiles automatically on `windows-latest` (`x86_64-pc-windows-msvc`) via `.github/workflows/build.yml`:
+1. `cargo fmt --all -- --check`
+2. `cargo clippy --all-targets -- -D warnings`
+3. `cargo test --all-targets`
+4. `cargo build --release` → uploads `RustHelper-win-x64` (`RustHelper.exe`) artifact.

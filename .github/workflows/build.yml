@@ -1,0 +1,50 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy lints
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --all-targets
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Check binary size
+        shell: pwsh
+        run: |
+          $exe = Get-Item "target/release/RustHelper.exe"
+          Write-Host "Built RustHelper.exe: $([math]::Round($exe.Length / 1KB, 1)) KB"
+
+      - name: Upload RustHelper artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RustHelper-win-x64
+          path: target/release/RustHelper.exe
+          if-no-files-found: error
