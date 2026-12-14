@@ -159,6 +159,11 @@ impl MainState {
             self.nvml.as_ref(),
             &mut self.cpu_tracker,
         ));
+        let (cpu_line, gpu_line, bat_line) = self.format_telemetry_lines();
+        let tip = format!("{cpu_line}\n{gpu_line}\n{bat_line}");
+        if let Some(ref mut tray) = self.tray {
+            tray.add_or_update(&tip);
+        }
     }
 
     fn rebuild_layout(&mut self) {
