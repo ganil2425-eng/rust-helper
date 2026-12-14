@@ -140,10 +140,8 @@ fn run_wmi_loop(stop: &AtomicBool, tx: &Sender<i32>) {
         if returned == 0 {
             continue;
         }
-        if let Some(obj) = objs[0].take() {
-            if let Some(code) = extract_event_id(&obj) {
-                let _ = tx.send(code);
-            }
+        if let Some(code) = objs[0].take().as_ref().and_then(extract_event_id) {
+            let _ = tx.send(code);
         }
     }
 }

@@ -79,12 +79,9 @@ pub fn decode_power_broadcast(wparam: usize, lparam: isize) -> Option<PowerEvent
         PBT_POWERSETTINGCHANGE if lparam != 0 => {
             let setting = unsafe { &*(lparam as *const POWERBROADCAST_SETTING) };
             let data = if setting.DataLength >= 4 {
-                u32::from_le_bytes([
-                    setting.Data[0],
-                    setting.Data[1],
-                    setting.Data[2],
-                    setting.Data[3],
-                ])
+                u32::from_le(unsafe {
+                    std::ptr::read_unaligned(setting.Data.as_ptr().cast::<u32>())
+                })
             } else {
                 u32::from(setting.Data[0])
             };
