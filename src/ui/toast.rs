@@ -11,10 +11,11 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HWND_TOPMOST,
     KillTimer, LWA_ALPHA, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetLayeredWindowAttributes, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_DESTROY, WM_ERASEBKGND,
-    WM_NCCREATE, WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, WM_DESTROY, WM_ERASEBKGND, WM_NCCREATE,
+    WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
@@ -134,6 +135,7 @@ impl ToastWindow {
         let y = work.bottom - px_h - (72.0 * scale).round() as i32;
 
         unsafe {
+            let _ = KillTimer(Some(self.hwnd), IDT_TOAST_TICK);
             let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 235, LWA_ALPHA);
             let _ = SetWindowPos(
                 self.hwnd,
@@ -145,9 +147,22 @@ impl ToastWindow {
                 SWP_NOACTIVATE,
             );
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            let _ = SetTimer(Some(self.hwnd), IDT_TOAST_TICK, 120, None);
+            if SetTimer(Some(self.hwnd), IDT_TOAST_TICK, 120, None) == 0 {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
         }
         invalidate_toast(self.hwnd, &self.state);
+    }
+
+    pub fn hide_now(&self) {
+        if let Ok(mut st) = self.state.try_borrow_mut() {
+            st.visible = false;
+            st.canvas.drop_target();
+        }
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), IDT_TOAST_TICK);
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
     }
 }
 
@@ -244,13 +259,26 @@ unsafe extern "system" fn toast_wndproc(
         WM_TIMER if wparam.0 == IDT_TOAST_TICK => {
             let now = unsafe { GetTickCount64() };
             let state = unsafe { &*ptr };
-            let elapsed = now.saturating_sub(state.borrow().shown_at_ms);
+            let Ok(shown_at) = state.try_borrow().map(|st| st.shown_at_ms) else {
+                return LRESULT(0);
+            };
+            let elapsed = now.saturating_sub(shown_at);
             if elapsed >= TOAST_HOLD_MS + TOAST_FADE_MS {
-                let mut st = state.borrow_mut();
-                st.visible = false;
-                st.canvas.drop_target();
+                if let Ok(mut st) = state.try_borrow_mut() {
+                    st.visible = false;
+                    st.canvas.drop_target();
+                }
                 unsafe {
                     let _ = KillTimer(Some(hwnd), IDT_TOAST_TICK);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_HIDEWINDOW | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
             } else if elapsed > TOAST_HOLD_MS {

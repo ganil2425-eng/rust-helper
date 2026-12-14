@@ -2299,6 +2299,9 @@ unsafe extern "system" fn main_wndproc(
                 if let Some(ov) = st.overlay.take() {
                     ov.hide();
                 }
+                if let Some(ref t) = st.toast {
+                    t.hide_now();
+                }
                 st.power_win = None;
                 st.extra_win = None;
                 st.overlay_cfg_win = None;
