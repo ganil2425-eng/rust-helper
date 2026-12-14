@@ -1,5 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -10,12 +12,12 @@ use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HWND_TOPMOST,
-    KillTimer, LWA_ALPHA, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    KillTimer, LWA_ALPHA, PostMessageW, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, WM_DESTROY, WM_ERASEBKGND, WM_NCCREATE,
-    WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, WM_APP, WM_DESTROY, WM_ERASEBKGND,
+    WM_NCCREATE, WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
@@ -23,6 +25,7 @@ use crate::ui::d2d::{D2dShared, HwndCanvas, draw_round_rect, draw_text, fill_rou
 use crate::ui::theme::{Theme, current_theme};
 
 const IDT_TOAST_TICK: usize = 201;
+const WM_APP_TOAST_EXPIRE: u32 = WM_APP + 22;
 const TOAST_HOLD_MS: u64 = 1200;
 const TOAST_FADE_MS: u64 = 300;
 const TOAST_W: i32 = 240;
@@ -36,6 +39,7 @@ struct ToastState {
     shown_at_ms: u64,
     fading: bool,
     visible: bool,
+    seq: Arc<AtomicU64>,
 }
 
 pub struct ToastWindow {
@@ -65,6 +69,7 @@ impl ToastWindow {
             shown_at_ms: 0,
             fading: false,
             visible: false,
+            seq: Arc::new(AtomicU64::new(0)),
         }));
 
         let raw_ptr = Rc::into_raw(Rc::clone(&state));
@@ -111,14 +116,16 @@ impl ToastWindow {
 
     pub fn show(&self, text: &str, accent_kind: u8) {
         let now = unsafe { GetTickCount64() };
-        {
+        let (seq_num, seq_ref) = {
             let mut st = self.state.borrow_mut();
             st.text = text.to_string();
             st.accent_kind = accent_kind;
             st.shown_at_ms = now;
             st.fading = false;
             st.visible = true;
-        }
+            let next = st.seq.fetch_add(1, Ordering::AcqRel) + 1;
+            (next, Arc::clone(&st.seq))
+        };
 
         let dpi = unsafe { GetDpiForWindow(self.hwnd) };
         let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
@@ -155,15 +162,46 @@ impl ToastWindow {
             }
         }
         invalidate_toast(self.hwnd, &self.state);
+
+        let hwnd_raw = self.hwnd.0 as usize;
+        let _ = std::thread::Builder::new()
+            .name("toast-expire".into())
+            .spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    TOAST_HOLD_MS + TOAST_FADE_MS + 350,
+                ));
+                if seq_ref.load(Ordering::Acquire) == seq_num {
+                    let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(target),
+                            WM_APP_TOAST_EXPIRE,
+                            WPARAM(seq_num as usize),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            });
     }
 
     pub fn hide_now(&self) {
         if let Ok(mut st) = self.state.try_borrow_mut() {
             st.visible = false;
+            st.fading = false;
+            st.seq.fetch_add(1, Ordering::AcqRel);
             st.canvas.drop_target();
         }
         unsafe {
             let _ = KillTimer(Some(self.hwnd), IDT_TOAST_TICK);
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_HIDEWINDOW | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
     }
@@ -272,6 +310,7 @@ unsafe extern "system" fn toast_wndproc(
                 if let Ok(mut st) = state.try_borrow_mut() {
                     st.visible = false;
                     st.fading = false;
+                    st.seq.fetch_add(1, Ordering::AcqRel);
                     st.canvas.drop_target();
                 }
                 unsafe {
@@ -300,6 +339,35 @@ unsafe extern "system" fn toast_wndproc(
                 let alpha = (fade.clamp(0.0, 1.0) * 235.0) as u8;
                 unsafe {
                     let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_TOAST_EXPIRE => {
+            let state = unsafe { &*ptr };
+            let current_seq = state
+                .try_borrow()
+                .map(|st| st.seq.load(Ordering::Acquire))
+                .unwrap_or(0);
+            if current_seq == wparam.0 as u64 {
+                if let Ok(mut st) = state.try_borrow_mut() {
+                    st.visible = false;
+                    st.fading = false;
+                    st.seq.fetch_add(1, Ordering::AcqRel);
+                    st.canvas.drop_target();
+                }
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), IDT_TOAST_TICK);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_HIDEWINDOW | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                    let _ = ShowWindow(hwnd, SW_HIDE);
                 }
             }
             LRESULT(0)

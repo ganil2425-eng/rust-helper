@@ -1,8 +1,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute,
@@ -10,22 +11,21 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
-use windows::Win32::System::Threading::INFINITE;
+use windows::Win32::System::Threading::{INFINITE, SetEvent, WaitForSingleObject};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-    GetWindowLongPtrW, HTCAPTION, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW, MB_ICONWARNING,
-    MB_OK, MWMO_INPUTAVAILABLE, MessageBoxW, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
-    PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE,
-    SW_SHOW, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONDBLCLK,
+    GetMessageW, GetWindowLongPtrW, HTCAPTION, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW,
+    MB_ICONWARNING, MB_OK, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, SystemParametersInfoW, TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_APP,
+    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCLBUTTONDOWN, WM_PAINT,
-    WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
@@ -65,6 +65,7 @@ use crate::worker::{HardwareWorker, HwCommand};
 
 pub const WM_APP_WMI_EVENT: u32 = WM_APP + 10;
 const WM_APP_QUIT: u32 = WM_APP + 11;
+const WM_APP_SHOW_POPUP: u32 = WM_APP + 12;
 
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const WM_ENDSESSION_MSG: u32 = 0x0016;
@@ -1173,31 +1174,47 @@ pub fn run_gui(
         win32::trim_working_set();
     }
 
-    let mut msg = Default::default();
-    let show_handles: Vec<_> = if guard.show_event.is_valid() {
-        vec![guard.show_event.0]
+    let show_stop = Arc::new(AtomicBool::new(false));
+    let show_waiter = if guard.show_event.is_valid() {
+        let evt_raw = guard.show_event.0.0 as usize;
+        let hwnd_raw = hwnd.0 as usize;
+        let stop = Arc::clone(&show_stop);
+        std::thread::Builder::new()
+            .name("show-waiter".into())
+            .spawn(move || {
+                let evt = HANDLE(evt_raw as *mut core::ffi::c_void);
+                let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+                loop {
+                    let _ = unsafe { WaitForSingleObject(evt, INFINITE) };
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    unsafe {
+                        let _ = PostMessageW(Some(target), WM_APP_SHOW_POPUP, WPARAM(0), LPARAM(0));
+                    }
+                }
+            })
+            .ok()
     } else {
-        Vec::new()
+        None
     };
 
-    loop {
-        while unsafe { PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-            if msg.message == WM_QUIT {
-                return;
-            }
-            unsafe {
-                let _ = TranslateMessage(&raw const msg);
-                DispatchMessageW(&raw const msg);
-            }
+    let mut msg = Default::default();
+    while unsafe { GetMessageW(&raw mut msg, None, 0, 0) }.0 > 0 {
+        unsafe {
+            let _ = TranslateMessage(&raw const msg);
+            DispatchMessageW(&raw const msg);
         }
+    }
 
-        let wait_handles = (!show_handles.is_empty()).then_some(show_handles.as_slice());
-        let wait_res = unsafe {
-            MsgWaitForMultipleObjectsEx(wait_handles, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
-        };
-        if !show_handles.is_empty() && wait_res.0 == 0 {
-            show_popup(&state);
+    show_stop.store(true, Ordering::Release);
+    if guard.show_event.is_valid() {
+        unsafe {
+            let _ = SetEvent(guard.show_event.0);
         }
+    }
+    if let Some(h) = show_waiter {
+        let _ = h.join();
     }
 }
 
@@ -2280,6 +2297,10 @@ unsafe extern "system" fn main_wndproc(
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
+            LRESULT(0)
+        }
+        WM_APP_SHOW_POPUP => {
+            show_popup(state);
             LRESULT(0)
         }
         WM_CAPTURECHANGED_MSG => {
