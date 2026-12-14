@@ -73,7 +73,7 @@ impl TrayController {
         self.add_or_update(tooltip);
     }
 
-    pub fn show_context_menu(&self, current_mode: i32, is_eco: bool) {
+    pub fn show_context_menu_for(hwnd: HWND, current_mode: i32, is_eco: bool) {
         let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
             return;
         };
@@ -141,17 +141,17 @@ impl TrayController {
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&raw mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetForegroundWindow(hwnd);
             let _ = TrackPopupMenu(
                 menu,
                 TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
                 pt.x,
                 pt.y,
                 None,
-                self.hwnd,
+                hwnd,
                 None,
             );
-            let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         }
     }
 }

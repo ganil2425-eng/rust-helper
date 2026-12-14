@@ -22,6 +22,7 @@ use windows::core::w;
 
 fn main() {
     win32::enable_trusted_dll_search();
+    install_panic_hook();
 
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--version") {
@@ -88,6 +89,22 @@ fn main() {
 
     ui::main_window::run_gui(guard, acpi, nvml, hw_worker, start_minimized);
     win32::trim_working_set();
+}
+
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let msg = format!("PANIC: {info}");
+        log::write_line(&msg);
+        let wide = win32::to_wide_null(&msg);
+        unsafe {
+            let _ = MessageBoxW(
+                None,
+                windows::core::PCWSTR(wide.as_ptr()),
+                w!("Rust Helper Error"),
+                MB_OK | MB_ICONWARNING,
+            );
+        }
+    }));
 }
 
 fn run_diag() {

@@ -17,14 +17,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA,
-    GetWindowLongPtrW, HTCAPTION, KillTimer, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
-    PM_REMOVE, PeekMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SPI_GETWORKAREA,
-    SW_HIDE, SW_SHOW, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCCREATE, WM_NCLBUTTONDOWN, WM_PAINT, WM_POWERBROADCAST, WM_QUIT,
-    WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetWindowLongPtrW, HTCAPTION, KillTimer, MB_ICONWARNING, MB_OK, MWMO_INPUTAVAILABLE,
+    MessageBoxW, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostQuitMessage,
+    QS_ALLINPUT, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SWP_NOZORDER,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
+    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCLBUTTONDOWN,
+    WM_PAINT, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
 
@@ -36,6 +37,7 @@ use crate::features::keyboard::AuraMode;
 use crate::features::nvidia::NvmlBackend;
 use crate::features::sensors::{self, CpuUsageTracker, SensorSnapshot};
 use crate::features::{battery, clamshell, display, modes};
+use crate::log;
 use crate::platform::power_events::{
     PowerEvent, PowerSource, PowerWatcher, decode_power_broadcast,
 };
@@ -102,6 +104,7 @@ struct MainState {
     cpu_tracker: CpuUsageTracker,
     sensors: Option<SensorSnapshot>,
     visible: bool,
+    last_shown_ms: u64,
     last_lost_focus_ms: u64,
     hovered: Option<ActionId>,
     dragging_battery: bool,
@@ -504,67 +507,6 @@ impl MainState {
         if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
     }
 
-    fn show_popup(&mut self) {
-        self.sync_from_hardware_and_config();
-        let scale = self.dpi_scale();
-        let px_w = (CARD_DIP_W * scale).round() as i32;
-        let px_h = (CARD_DIP_H * scale).round() as i32;
-
-        let mut work = RECT::default();
-        let _ = unsafe {
-            SystemParametersInfoW(
-                SPI_GETWORKAREA,
-                0,
-                Some((&raw mut work).cast()),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            )
-        };
-        let (x, y) = compute_popup_origin(
-            RectI {
-                left: work.left,
-                top: work.top,
-                right: work.right,
-                bottom: work.bottom,
-            },
-            px_w,
-            px_h,
-            (12.0 * scale).round() as i32,
-        );
-
-        self.visible = true;
-        unsafe {
-            let _ = SetWindowPos(self.hwnd, None, x, y, px_w, px_h, SWP_NOZORDER);
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(self.hwnd);
-            let _ = SetTimer(Some(self.hwnd), IDT_SENSOR, 1000, None);
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-        }
-        let now = unsafe { GetTickCount64() };
-        self.anim.start(
-            "bat_slider",
-            self.battery_slider.value as f32,
-            self.battery_slider.value as f32,
-            0,
-            now,
-        );
-    }
-
-    fn hide_popup(&mut self) {
-        if !self.visible {
-            return;
-        }
-        self.visible = false;
-        self.dragging_battery = false;
-        self.hovered = None;
-        self.canvas.drop_target();
-        unsafe {
-            let _ = KillTimer(Some(self.hwnd), IDT_SENSOR);
-            let _ = KillTimer(Some(self.hwnd), IDT_ANIM);
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
-        }
-        win32::trim_working_set();
-    }
-
     fn kick_anim(&mut self) {
         unsafe {
             let _ = SetTimer(Some(self.hwnd), IDT_ANIM, 16, None);
@@ -574,7 +516,7 @@ impl MainState {
     fn execute_action(&mut self, action: ActionId) {
         let now = unsafe { GetTickCount64() };
         match action {
-            ActionId::CloseWindow => self.hide_popup(),
+            ActionId::CloseWindow => {}
             ActionId::QuitApp => unsafe { PostQuitMessage(0) },
             ActionId::PerfSilent => self.set_perf_mode(2, now),
             ActionId::PerfBalanced => self.set_perf_mode(0, now),
@@ -763,10 +705,25 @@ pub fn run_gui(
     worker: HardwareWorker,
     start_minimized: bool,
 ) {
-    let Ok(shared) = D2dShared::new().map(Rc::new) else {
-        return;
+    let shared = match D2dShared::new() {
+        Ok(s) => Rc::new(s),
+        Err(err) => {
+            let msg = format!("Direct2D/DirectWrite init failed: {err}");
+            log::write_line(&msg);
+            let wide = win32::to_wide_null(&msg);
+            unsafe {
+                let _ = MessageBoxW(
+                    None,
+                    windows::core::PCWSTR(wide.as_ptr()),
+                    w!("Rust Helper Error"),
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
+            return;
+        }
     };
     let Ok(hinst) = (unsafe { GetModuleHandleW(None) }) else {
+        log::write_line("GetModuleHandleW failed");
         return;
     };
     let class_name = w!("RustHelperMainClass");
@@ -794,6 +751,7 @@ pub fn run_gui(
         cpu_tracker: CpuUsageTracker::new(),
         sensors: None,
         visible: false,
+        last_shown_ms: 0,
         last_lost_focus_ms: 0,
         hovered: None,
         dragging_battery: false,
@@ -825,7 +783,7 @@ pub fn run_gui(
     }));
 
     let raw_ptr = Rc::into_raw(Rc::clone(&state));
-    let Ok(hwnd) = (unsafe {
+    let hwnd = match unsafe {
         CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             class_name,
@@ -840,11 +798,15 @@ pub fn run_gui(
             Some(hinst.into()),
             Some(raw_ptr.cast()),
         )
-    }) else {
-        unsafe {
-            drop(Rc::from_raw(raw_ptr));
+    } {
+        Ok(hwnd) => hwnd,
+        Err(err) => {
+            log::write_line(&format!("CreateWindowExW failed: {err}"));
+            unsafe {
+                drop(Rc::from_raw(raw_ptr));
+            }
+            return;
         }
-        return;
     };
 
     {
@@ -854,9 +816,9 @@ pub fn run_gui(
         st.power_watcher = Some(PowerWatcher::register(hwnd));
         apply_dwm_style(hwnd, current_theme().dark);
         st.sync_from_hardware_and_config();
-        if !start_minimized {
-            st.show_popup();
-        }
+    }
+    if !start_minimized {
+        show_popup(&state);
     }
 
     // Apply initial startup hardware policies cleanly without blocking UI startup
@@ -898,9 +860,76 @@ pub fn run_gui(
             MsgWaitForMultipleObjectsEx(wait_handles, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
         };
         if !show_handles.is_empty() && wait_res.0 == 0 {
-            state.borrow_mut().show_popup();
+            show_popup(&state);
         }
     }
+}
+
+fn show_popup(state: &RefCell<MainState>) {
+    let (hwnd, x, y, px_w, px_h) = {
+        let mut st = state.borrow_mut();
+        st.sync_from_hardware_and_config();
+        let scale = st.dpi_scale();
+        let px_w = (CARD_DIP_W * scale).round() as i32;
+        let px_h = (CARD_DIP_H * scale).round() as i32;
+
+        let mut work = RECT::default();
+        let _ = unsafe {
+            SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some((&raw mut work).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        };
+        let (x, y) = compute_popup_origin(
+            RectI {
+                left: work.left,
+                top: work.top,
+                right: work.right,
+                bottom: work.bottom,
+            },
+            px_w,
+            px_h,
+            (12.0 * scale).round() as i32,
+        );
+
+        let now = unsafe { GetTickCount64() };
+        st.visible = true;
+        st.last_shown_ms = now;
+        let bat_val = st.battery_slider.value as f32;
+        st.anim.start("bat_slider", bat_val, bat_val, 0, now);
+        (st.hwnd, x, y, px_w, px_h)
+    };
+
+    unsafe {
+        let _ = SetWindowPos(hwnd, None, x, y, px_w, px_h, SWP_NOZORDER);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetTimer(Some(hwnd), IDT_SENSOR, 1000, None);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+fn hide_popup(state: &RefCell<MainState>) {
+    let hwnd = {
+        let mut st = state.borrow_mut();
+        if !st.visible {
+            return;
+        }
+        st.visible = false;
+        st.dragging_battery = false;
+        st.hovered = None;
+        st.canvas.drop_target();
+        st.hwnd
+    };
+
+    unsafe {
+        let _ = KillTimer(Some(hwnd), IDT_SENSOR);
+        let _ = KillTimer(Some(hwnd), IDT_ANIM);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    win32::trim_working_set();
 }
 
 fn apply_dwm_style(hwnd: HWND, dark: bool) {
@@ -923,7 +952,10 @@ fn apply_dwm_style(hwnd: HWND, dark: bool) {
 }
 
 fn paint_main_window(hwnd: HWND, state: &RefCell<MainState>) {
-    let mut st = state.borrow_mut();
+    let Ok(mut st) = state.try_borrow_mut() else {
+        let _ = unsafe { ValidateRect(Some(hwnd), None) };
+        return;
+    };
     let theme = current_theme();
     let shared = Rc::clone(&st.shared);
     let hovered = st.hovered;
@@ -1041,10 +1073,9 @@ unsafe extern "system" fn main_wndproc(
     let state = unsafe { &*ptr };
 
     let taskbar_msg = state
-        .borrow()
-        .tray
-        .as_ref()
-        .map(|t| t.taskbar_created_msg)
+        .try_borrow()
+        .ok()
+        .and_then(|st| st.tray.as_ref().map(|t| t.taskbar_created_msg))
         .unwrap_or(0);
     if taskbar_msg != 0 && msg == taskbar_msg {
         handle_taskbar_created(state);
@@ -1054,7 +1085,9 @@ unsafe extern "system" fn main_wndproc(
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_SIZE => {
-            state.borrow_mut().canvas.resize(hwnd);
+            if let Ok(mut st) = state.try_borrow_mut() {
+                st.canvas.resize(hwnd);
+            }
             LRESULT(0)
         }
         WM_PAINT => {
@@ -1154,7 +1187,11 @@ unsafe extern "system" fn main_wndproc(
                 .find(|b| b.rect.contains(dx, dy))
                 .map(|b| b.id);
             if let Some(action) = hit_btn {
-                state.borrow_mut().execute_action(action);
+                if action == ActionId::CloseWindow {
+                    hide_popup(state);
+                } else {
+                    state.borrow_mut().execute_action(action);
+                }
                 return LRESULT(0);
             }
 
@@ -1209,10 +1246,22 @@ unsafe extern "system" fn main_wndproc(
         }
         WM_ACTIVATE => {
             let active_state = (wparam.0 & 0xFFFF) as u32;
-            if active_state == WA_INACTIVE && !state.borrow().topmost {
-                let mut st = state.borrow_mut();
-                st.last_lost_focus_ms = unsafe { GetTickCount64() };
-                st.hide_popup();
+            if active_state == WA_INACTIVE {
+                let now = unsafe { GetTickCount64() };
+                let should_hide = {
+                    let Ok(mut st) = state.try_borrow_mut() else {
+                        return LRESULT(0);
+                    };
+                    if st.visible && !st.topmost && now.saturating_sub(st.last_shown_ms) >= 250 {
+                        st.last_lost_focus_ms = now;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_hide {
+                    hide_popup(state);
+                }
             }
             LRESULT(0)
         }
@@ -1271,24 +1320,30 @@ unsafe extern "system" fn main_wndproc(
                     (st.visible, now.saturating_sub(st.last_lost_focus_ms) < 250)
                 };
                 if currently_visible {
-                    state.borrow_mut().hide_popup();
+                    hide_popup(state);
                 } else if !just_deactivated {
-                    state.borrow_mut().show_popup();
+                    show_popup(state);
                 }
             } else if mouse_msg == WM_RBUTTONUP {
-                let st = state.borrow();
-                if let Some(ref tray) = st.tray {
-                    tray.show_context_menu(st.perf_mode, st.gpu_mode == GpuMode::Eco);
+                let menu_args = state
+                    .try_borrow()
+                    .ok()
+                    .map(|st| (st.hwnd, st.perf_mode, st.gpu_mode == GpuMode::Eco));
+                if let Some((menu_hwnd, mode, eco)) = menu_args {
+                    TrayController::show_context_menu_for(menu_hwnd, mode, eco);
                 }
             }
             LRESULT(0)
         }
         WM_COMMAND => {
             let cmd = wparam.0 & 0xFFFF;
+            if cmd == MENU_OPEN {
+                show_popup(state);
+                return LRESULT(0);
+            }
             let now = unsafe { GetTickCount64() };
             let mut st = state.borrow_mut();
             match cmd {
-                MENU_OPEN => st.show_popup(),
                 MENU_SILENT => st.set_perf_mode(2, now),
                 MENU_BALANCED => st.set_perf_mode(0, now),
                 MENU_TURBO => st.set_perf_mode(1, now),
