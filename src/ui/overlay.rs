@@ -3,10 +3,15 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_SHIFT,
@@ -16,13 +21,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL, KillTimer, LWA_ALPHA,
     LoadCursorW, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetLayeredWindowAttributes, SetTimer,
-    SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_DESTROY,
-    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
-    WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SWP_NOSIZE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetLayeredWindowAttributes,
+    SetTimer, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::core::w;
+use windows::core::{PWSTR, w};
 
 use crate::acpi::AcpiBackend;
 use crate::acpi::constants::{FX506HF_FAN_MAX_CPU, FX506HF_FAN_MAX_GPU};
@@ -38,18 +43,24 @@ const IDT_OVERLAY: usize = 301;
 const IDT_DRAG_POLL: usize = 302;
 const HISTORY_LEN: usize = 48;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+pub const DEFAULT_CPU_COLOR: u32 = 0x003C_DCFF;
+pub const DEFAULT_GPU_COLOR: u32 = 0x0000_FF50;
+pub const DEFAULT_ALPHA: u8 = 216;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayMode {
-    Light = 0,
-    Default = 1,
+    Default = 0,
+    Light = 1,
     Full = 2,
+    Complete = 3,
 }
 
 impl OverlayMode {
     pub fn from_i64(v: i64) -> Self {
         match v {
-            0 => Self::Light,
+            1 => Self::Light,
             2 => Self::Full,
+            3 => Self::Complete,
             _ => Self::Default,
         }
     }
@@ -58,19 +69,117 @@ impl OverlayMode {
         match self {
             Self::Light => Self::Default,
             Self::Default => Self::Full,
-            Self::Full => Self::Light,
+            Self::Full => Self::Complete,
+            Self::Complete => Self::Light,
         }
     }
 }
 
-pub fn overlay_dip_size(mode: OverlayMode, scale_pct: i64) -> (f32, f32) {
-    let base_w = match mode {
-        OverlayMode::Light => 260.0,
-        OverlayMode::Default => 390.0,
-        OverlayMode::Full => 480.0,
-    };
-    let base_h = 56.0;
-    let s = (scale_pct.clamp(70, 180) as f32) / 100.0;
+#[derive(Clone, Copy)]
+pub struct OverlayBlocks {
+    pub fps: bool,
+    pub temp: bool,
+    pub fans: bool,
+    pub chart: bool,
+    pub power: bool,
+    pub usage: bool,
+    pub ram: bool,
+    pub battery: bool,
+    pub labels: bool,
+    pub inline: bool,
+}
+
+pub fn mode_key(base: &str, mode: OverlayMode) -> String {
+    let idx = mode as i32;
+    if idx == 0 {
+        base.to_string()
+    } else {
+        format!("{base}_{idx}")
+    }
+}
+
+pub fn default_block_for_mode(key: &str, mode: OverlayMode) -> bool {
+    match (mode, key) {
+        (_, "overlay_show_fps") => true,
+        (_, "overlay_show_temp") => true,
+        (_, "overlay_show_power") => true,
+        (OverlayMode::Light, _) => false,
+        (OverlayMode::Default, "overlay_show_fans" | "overlay_show_chart") => true,
+        (OverlayMode::Default, _) => false,
+        (OverlayMode::Full, "overlay_show_fans" | "overlay_show_chart" | "overlay_show_usage") => {
+            true
+        }
+        (OverlayMode::Full, _) => false,
+        (OverlayMode::Complete, _) => true,
+    }
+}
+
+pub fn is_block_shown(key: &str, mode: OverlayMode) -> bool {
+    if key == "overlay_names" || key == "overlay_inline" {
+        return AppConfig::global()
+            .lock()
+            .map(|c| {
+                let def = i64::from(key == "overlay_names" && mode == OverlayMode::Complete);
+                c.get_i64(&mode_key(key, mode), def) != 0
+            })
+            .unwrap_or(false);
+    }
+    let def = default_block_for_mode(key, mode);
+    AppConfig::global()
+        .lock()
+        .map(|c| c.get_i64(&mode_key(key, mode), i64::from(def)) != 0)
+        .unwrap_or(def)
+}
+
+impl OverlayBlocks {
+    pub fn load(mode: OverlayMode) -> Self {
+        Self {
+            fps: is_block_shown("overlay_show_fps", mode),
+            temp: is_block_shown("overlay_show_temp", mode),
+            fans: is_block_shown("overlay_show_fans", mode),
+            chart: is_block_shown("overlay_show_chart", mode),
+            power: is_block_shown("overlay_show_power", mode),
+            usage: is_block_shown("overlay_show_usage", mode),
+            ram: is_block_shown("overlay_show_ram", mode),
+            battery: is_block_shown("overlay_show_battery", mode),
+            labels: is_block_shown("overlay_names", mode),
+            inline: is_block_shown("overlay_inline", mode),
+        }
+    }
+}
+
+pub fn overlay_dip_size(blocks: OverlayBlocks, scale_pct: i64) -> (f32, f32) {
+    let mut base_w = 14.0f32;
+    if blocks.fps {
+        base_w += 54.0;
+    }
+    if blocks.labels {
+        base_w += 84.0;
+    }
+    if blocks.temp || blocks.fans {
+        base_w += if blocks.fans { 126.0 } else { 72.0 };
+    }
+    if blocks.chart {
+        base_w += 118.0;
+    }
+    if blocks.power {
+        base_w += 56.0;
+    }
+    if blocks.usage {
+        base_w += 52.0;
+    }
+    if blocks.ram {
+        base_w += 78.0;
+    }
+    if blocks.battery {
+        base_w += 56.0;
+    }
+    if blocks.inline {
+        base_w += 24.0;
+    }
+    base_w = base_w.max(150.0);
+    let base_h = if blocks.inline { 44.0 } else { 54.0 };
+    let s = (scale_pct.clamp(50, 180) as f32) / 100.0;
     ((base_w * s).round(), (base_h * s).round())
 }
 
@@ -83,12 +192,18 @@ struct OverlayState {
     cpu_tracker: CpuUsageTracker,
     etw: EtwFpsMonitor,
     visible: bool,
+    auto_hidden: bool,
     interactive: bool,
     dragging: bool,
     drag_cursor_start: POINT,
     drag_win_start: POINT,
     mode: OverlayMode,
+    blocks: OverlayBlocks,
+    game_only: bool,
     scale_pct: i64,
+    alpha: u8,
+    cpu_color: u32,
+    gpu_color: u32,
     cpu_history: VecDeque<f32>,
     gpu_history: VecDeque<f32>,
     fps: f64,
@@ -131,12 +246,18 @@ impl HardwareOverlay {
             cpu_tracker: CpuUsageTracker::new(),
             etw: EtwFpsMonitor::new(),
             visible: false,
+            auto_hidden: false,
             interactive: false,
             dragging: false,
             drag_cursor_start: POINT::default(),
             drag_win_start: POINT::default(),
             mode: OverlayMode::Default,
+            blocks: OverlayBlocks::load(OverlayMode::Default),
+            game_only: false,
             scale_pct: 100,
+            alpha: DEFAULT_ALPHA,
+            cpu_color: DEFAULT_CPU_COLOR,
+            gpu_color: DEFAULT_GPU_COLOR,
             cpu_history: VecDeque::from(vec![0.0; HISTORY_LEN]),
             gpu_history: VecDeque::from(vec![0.0; HISTORY_LEN]),
             fps: 0.0,
@@ -158,7 +279,7 @@ impl HardwareOverlay {
                 16,
                 16,
                 390,
-                56,
+                54,
                 None,
                 None,
                 Some(hinst.into()),
@@ -180,7 +301,7 @@ impl HardwareOverlay {
                 (&raw const round_pref).cast(),
                 4,
             );
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 224, LWA_ALPHA);
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), DEFAULT_ALPHA, LWA_ALPHA);
         }
 
         state.borrow_mut().hwnd = hwnd;
@@ -191,27 +312,43 @@ impl HardwareOverlay {
         self.state.borrow().visible
     }
 
+    pub fn refresh_settings(&self) {
+        let (visible, alpha) = {
+            let mut st = self.state.borrow_mut();
+            st.reload_config();
+            if st.visible {
+                st.resize_in_place();
+            }
+            (st.visible, st.alpha)
+        };
+        unsafe {
+            let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA);
+            if visible {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+    }
+
     pub fn show(&self) {
-        let (x, y, px_w, px_h) = {
+        let (x, y, px_w, px_h, alpha, should_show_now) = {
             let mut st = self.state.borrow_mut();
             if st.visible {
                 return;
             }
-            if let Ok(cfg) = AppConfig::global().lock() {
-                st.mode = OverlayMode::from_i64(cfg.get_i64("overlay_mode", 1));
-                st.scale_pct = cfg.get_i64("overlay_scale", 100).clamp(70, 180);
-            }
+            st.reload_config();
             st.visible = true;
             st.interactive = false;
             st.dragging = false;
             let pid = foreground_pid();
             st.etw_available = st.etw.start(pid);
             st.refresh_tick();
-            st.compute_window_rect()
+            let rect = st.compute_window_rect();
+            (rect.0, rect.1, rect.2, rect.3, st.alpha, !st.auto_hidden)
         };
 
         set_click_through(self.hwnd, true);
         unsafe {
+            let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA);
             let _ = SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),
@@ -221,10 +358,19 @@ impl HardwareOverlay {
                 px_h,
                 SWP_NOACTIVATE,
             );
-            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(
+                self.hwnd,
+                if should_show_now {
+                    SW_SHOWNOACTIVATE
+                } else {
+                    SW_HIDE
+                },
+            );
             let _ = SetTimer(Some(self.hwnd), IDT_OVERLAY, 1000, None);
             let _ = SetTimer(Some(self.hwnd), IDT_DRAG_POLL, 120, None);
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
+            if should_show_now {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
         }
     }
 
@@ -235,6 +381,7 @@ impl HardwareOverlay {
                 return;
             }
             st.visible = false;
+            st.auto_hidden = false;
             st.dragging = false;
             st.interactive = false;
             st.fps = 0.0;
@@ -271,16 +418,26 @@ impl Drop for HardwareOverlay {
 }
 
 impl OverlayState {
+    fn reload_config(&mut self) {
+        if let Ok(cfg) = AppConfig::global().lock() {
+            self.mode = OverlayMode::from_i64(cfg.get_i64("overlay_mode", 0));
+            self.game_only = cfg.get_bool("overlay_game_only");
+            self.scale_pct = cfg.get_i64("overlay_scale", 100).clamp(50, 180);
+            self.alpha = cfg
+                .get_i64("overlay_alpha", i64::from(DEFAULT_ALPHA))
+                .clamp(60, 255) as u8;
+            self.cpu_color = cfg.get_i64("overlay_color_cpu", i64::from(DEFAULT_CPU_COLOR)) as u32;
+            self.gpu_color = cfg.get_i64("overlay_color_gpu", i64::from(DEFAULT_GPU_COLOR)) as u32;
+        }
+        self.blocks = OverlayBlocks::load(self.mode);
+    }
+
     fn dpi_scale(&self) -> f32 {
         unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32 / 96.0
     }
 
-    fn effective_scale(&self) -> f32 {
-        self.dpi_scale() * (self.scale_pct.clamp(70, 180) as f32 / 100.0)
-    }
-
     fn compute_window_rect(&self) -> (i32, i32, i32, i32) {
-        let (dip_w, dip_h) = overlay_dip_size(self.mode, self.scale_pct);
+        let (dip_w, dip_h) = overlay_dip_size(self.blocks, self.scale_pct);
         let dpi = self.dpi_scale();
         let px_w = (dip_w * dpi).round() as i32;
         let px_h = (dip_h * dpi).round() as i32;
@@ -314,7 +471,7 @@ impl OverlayState {
     }
 
     fn resize_in_place(&mut self) {
-        let (dip_w, dip_h) = overlay_dip_size(self.mode, self.scale_pct);
+        let (dip_w, dip_h) = overlay_dip_size(self.blocks, self.scale_pct);
         let dpi = self.dpi_scale();
         let px_w = (dip_w * dpi).round() as i32;
         let px_h = (dip_h * dpi).round() as i32;
@@ -335,12 +492,23 @@ impl OverlayState {
 
     fn refresh_tick(&mut self) {
         let pid = foreground_pid();
+        let is_desktop = self.game_only && is_desktop_process(pid);
+        self.auto_hidden = is_desktop;
+
         if self.etw_available {
-            self.etw.set_target_pid(pid);
-            self.etw.flush();
-            self.fps = self.etw.sample_fps();
+            self.etw.set_target_pid(if is_desktop { 0 } else { pid });
+            if !is_desktop {
+                self.etw.flush();
+                self.fps = self.etw.sample_fps();
+            } else {
+                self.fps = 0.0;
+            }
         } else {
             self.fps = 0.0;
+        }
+
+        if is_desktop {
+            return;
         }
 
         let snap = sensors::read_sensors(
@@ -379,10 +547,60 @@ fn foreground_pid() -> u32 {
     pid
 }
 
+fn is_desktop_process(pid: u32) -> bool {
+    if pid <= 4 {
+        return true;
+    }
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return false;
+    };
+    let mut buf = [0u16; 260];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &raw mut len,
+        )
+    };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if ok.is_err() {
+        return false;
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    let exe = full
+        .rsplit('\\')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(".exe")
+        .trim_end_matches(".EXE");
+    matches!(
+        exe.to_ascii_lowercase().as_str(),
+        "explorer"
+            | "chrome"
+            | "msedge"
+            | "brave"
+            | "firefox"
+            | "windowsterminal"
+            | "powershell"
+            | "pwsh"
+            | "cmd"
+            | "code"
+            | "notepad"
+            | "taskmgr"
+            | "systemsettings"
+            | "shellexperiencehost"
+            | "searchhost"
+            | "rusthelper"
+    )
+}
+
 fn drag_keys_down() -> bool {
     unsafe {
-        (GetAsyncKeyState(i32::from(VK_CONTROL.0)) & (0x8000u16 as i16)) != 0
-            && (GetAsyncKeyState(i32::from(VK_SHIFT.0)) & (0x8000u16 as i16)) != 0
+        GetAsyncKeyState(i32::from(VK_CONTROL.0)) < 0 && GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0
     }
 }
 
@@ -400,6 +618,15 @@ fn set_click_through(hwnd: HWND, click_through: bool) {
     }
 }
 
+fn packed_to_d2d(packed: u32) -> windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+    rgba(
+        ((packed >> 16) & 0xFF) as u8,
+        ((packed >> 8) & 0xFF) as u8,
+        (packed & 0xFF) as u8,
+        1.0,
+    )
+}
+
 fn paint_overlay(hwnd: HWND, state: &RefCell<OverlayState>) {
     let Ok(mut st) = state.try_borrow_mut() else {
         let _ = unsafe { ValidateRect(Some(hwnd), None) };
@@ -407,28 +634,28 @@ fn paint_overlay(hwnd: HWND, state: &RefCell<OverlayState>) {
     };
 
     let shared = Rc::clone(&st.shared);
-    let mode = st.mode;
+    let blocks = st.blocks;
     let interactive = st.interactive;
     let fps = st.fps;
-    let scale = (st.scale_pct.clamp(70, 180) as f32) / 100.0;
-    let (base_w, base_h) = overlay_dip_size(mode, st.scale_pct);
+    let scale = (st.scale_pct.clamp(50, 180) as f32) / 100.0;
+    let (base_w, base_h) = overlay_dip_size(blocks, st.scale_pct);
     let snap = st.snapshot.clone();
     let cpu_hist: Vec<f32> = st.cpu_history.iter().copied().collect();
     let gpu_hist: Vec<f32> = st.gpu_history.iter().copied().collect();
+    let cpu_col = packed_to_d2d(st.cpu_color);
+    let gpu_col = packed_to_d2d(st.gpu_color);
 
     if let Ok((rt, brush)) = st.canvas.ensure_target(&shared, hwnd) {
         let bg = if interactive {
             rgba(18, 26, 40, 0.96)
         } else {
-            rgba(11, 14, 21, 0.92)
+            rgba(10, 12, 18, 0.95)
         };
         let border = if interactive {
-            rgba(56, 189, 248, 0.90)
+            rgba(56, 189, 248, 0.92)
         } else {
             rgba(60, 72, 92, 0.85)
         };
-        let cpu_col = rgba(56, 189, 248, 1.0);
-        let gpu_col = rgba(52, 211, 153, 1.0);
         let text_col = rgba(241, 245, 249, 1.0);
         let muted_col = rgba(148, 163, 184, 1.0);
 
@@ -440,160 +667,268 @@ fn paint_overlay(hwnd: HWND, state: &RefCell<OverlayState>) {
         let box_rc = RectF::new(1.0, 1.0, base_w - 2.0, base_h - 2.0);
         draw_round_rect(rt, brush, box_rc.d2d(), 6.0 * scale, 1.2, border);
 
-        // Column 1: FPS
-        let fps_str = if fps >= 1.0 {
-            format!("{:.0}", fps.round())
-        } else {
-            "--".into()
-        };
-        let fps_col = if fps >= 30.0 { gpu_col } else { text_col };
-        draw_text(
-            rt,
-            brush,
-            &shared.text.section,
-            RectF::new(10.0 * scale, 9.0 * scale, 44.0 * scale, 20.0 * scale).d2d(),
-            &fps_str,
-            fps_col,
-        );
-        draw_text(
-            rt,
-            brush,
-            &shared.text.small,
-            RectF::new(10.0 * scale, 30.0 * scale, 44.0 * scale, 16.0 * scale).d2d(),
-            "FPS",
-            muted_col,
-        );
+        let mut x = 10.0 * scale;
+        let row1_y = if blocks.inline { 13.0 } else { 8.0 } * scale;
+        let row2_y = 28.0 * scale;
 
-        let (cpu_line, gpu_line, extra_line) = if let Some(ref s) = snap {
-            let cp = s
-                .cpu_usage_pct
-                .map(|u| format!("{u:>3}%"))
-                .unwrap_or_else(|| " --%".into());
-            let ct = s
-                .cpu_temp_c
-                .map(|c| format!("{:.0}°", c))
-                .unwrap_or_else(|| "--°".into());
-            let cf = crate::features::sensors::format_fan_speed(
-                s.cpu_fan_raw,
-                FX506HF_FAN_MAX_CPU,
-                true,
-            )
-            .unwrap_or_else(|| "0".into());
-
-            let gp = if s.gpu.asleep {
-                "GPU  Asleep".into()
+        if blocks.fps {
+            let fps_str = if fps >= 1.0 {
+                format!("{:.0}", fps.round())
             } else {
-                let u = s
-                    .gpu
-                    .gpu_util_pct
+                "--".into()
+            };
+            let fps_col = if fps >= 30.0 { gpu_col } else { text_col };
+            draw_text(
+                rt,
+                brush,
+                &shared.text.section,
+                RectF::new(x, row1_y, 44.0 * scale, 18.0 * scale).d2d(),
+                &fps_str,
+                fps_col,
+            );
+            if !blocks.inline {
+                draw_text(
+                    rt,
+                    brush,
+                    &shared.text.small,
+                    RectF::new(x, row2_y, 44.0 * scale, 16.0 * scale).d2d(),
+                    "FPS",
+                    muted_col,
+                );
+            }
+            x += 54.0 * scale;
+        }
+
+        if blocks.labels {
+            draw_text(
+                rt,
+                brush,
+                &shared.text.small,
+                RectF::new(x, row1_y, 80.0 * scale, 18.0 * scale).d2d(),
+                "i5-11400H",
+                cpu_col,
+            );
+            if !blocks.inline {
+                draw_text(
+                    rt,
+                    brush,
+                    &shared.text.small,
+                    RectF::new(x, row2_y, 80.0 * scale, 18.0 * scale).d2d(),
+                    "RTX 2050",
+                    gpu_col,
+                );
+            }
+            x += 84.0 * scale;
+        }
+
+        if let Some(ref s) = snap {
+            if blocks.temp || blocks.fans {
+                let col_w = if blocks.fans { 122.0 } else { 68.0 } * scale;
+                let cpu_t = if blocks.temp {
+                    s.cpu_temp_c
+                        .map(|c| format!("{:.0}°", c))
+                        .unwrap_or_else(|| "--°".into())
+                } else {
+                    String::new()
+                };
+                let cpu_f = if blocks.fans {
+                    sensors::format_fan_speed(s.cpu_fan_raw, FX506HF_FAN_MAX_CPU, true)
+                        .map(|f| format!(" {f}"))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let cpu_str = format!("CPU {cpu_t}{cpu_f}");
+
+                let gpu_str = if s.gpu.asleep {
+                    "GPU Asleep".into()
+                } else {
+                    let gt = if blocks.temp {
+                        s.gpu
+                            .temp_c
+                            .map(|c| format!("{c}°"))
+                            .unwrap_or_else(|| "--°".into())
+                    } else {
+                        String::new()
+                    };
+                    let gf = if blocks.fans {
+                        sensors::format_fan_speed(s.gpu_fan_raw, FX506HF_FAN_MAX_GPU, true)
+                            .map(|f| format!(" {f}"))
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    format!("GPU {gt}{gf}")
+                };
+
+                draw_text(
+                    rt,
+                    brush,
+                    &shared.text.small,
+                    RectF::new(x, row1_y, col_w, 18.0 * scale).d2d(),
+                    &cpu_str,
+                    cpu_col,
+                );
+                if !blocks.inline {
+                    draw_text(
+                        rt,
+                        brush,
+                        &shared.text.small,
+                        RectF::new(x, row2_y, col_w, 18.0 * scale).d2d(),
+                        &gpu_str,
+                        gpu_col,
+                    );
+                }
+                x += col_w + 4.0 * scale;
+            }
+
+            if blocks.chart {
+                let chart_w = 110.0 * scale;
+                let chart_h = if blocks.inline { 24.0 } else { 36.0 } * scale;
+                let chart_rc = RectF::new(x, 9.0 * scale, chart_w, chart_h);
+                fill_round_rect(
+                    rt,
+                    brush,
+                    chart_rc.d2d(),
+                    4.0,
+                    with_alpha(rgba(255, 255, 255, 1.0), 0.05),
+                );
+                draw_sparkline(rt, brush, chart_rc, &cpu_hist, cpu_col);
+                draw_sparkline(rt, brush, chart_rc, &gpu_hist, gpu_col);
+                x += chart_w + 8.0 * scale;
+            }
+
+            if blocks.power {
+                let gpu_pw = if s.gpu.asleep {
+                    "--".into()
+                } else {
+                    s.gpu
+                        .power_w
+                        .map(|w| format!("{w:.1}W"))
+                        .unwrap_or_else(|| "--".into())
+                };
+                draw_text(
+                    rt,
+                    brush,
+                    &shared.text.small_right,
+                    RectF::new(x, row1_y, 50.0 * scale, 18.0 * scale).d2d(),
+                    "dGPU",
+                    muted_col,
+                );
+                if !blocks.inline {
+                    draw_text(
+                        rt,
+                        brush,
+                        &shared.text.small_right,
+                        RectF::new(x, row2_y, 50.0 * scale, 18.0 * scale).d2d(),
+                        &gpu_pw,
+                        gpu_col,
+                    );
+                }
+                x += 56.0 * scale;
+            }
+
+            if blocks.usage {
+                let cu = s
+                    .cpu_usage_pct
                     .map(|p| format!("{p:>3}%"))
                     .unwrap_or_else(|| " --%".into());
-                let t = s
-                    .gpu
-                    .temp_c
-                    .map(|c| format!("{c}°"))
-                    .unwrap_or_else(|| "--°".into());
-                let pw = s
-                    .gpu
-                    .power_w
-                    .map(|w| format!(" {w:.0}W"))
-                    .unwrap_or_default();
-                let gf = crate::features::sensors::format_fan_speed(
-                    s.gpu_fan_raw,
-                    FX506HF_FAN_MAX_GPU,
-                    true,
-                )
-                .unwrap_or_default();
-                if mode == OverlayMode::Light {
-                    format!("GPU {u} {t}")
+                let gu = if s.gpu.asleep {
+                    "  0%".into()
                 } else {
-                    format!("GPU {u} {t}{pw} {gf}")
+                    s.gpu
+                        .gpu_util_pct
+                        .map(|p| format!("{p:>3}%"))
+                        .unwrap_or_else(|| " --%".into())
+                };
+                draw_text(
+                    rt,
+                    brush,
+                    &shared.text.small_right,
+                    RectF::new(x, row1_y, 44.0 * scale, 18.0 * scale).d2d(),
+                    &cu,
+                    cpu_col,
+                );
+                if !blocks.inline {
+                    draw_text(
+                        rt,
+                        brush,
+                        &shared.text.small_right,
+                        RectF::new(x, row2_y, 44.0 * scale, 18.0 * scale).d2d(),
+                        &gu,
+                        gpu_col,
+                    );
                 }
-            };
+                x += 52.0 * scale;
+            }
 
-            let cl = if mode == OverlayMode::Light {
-                format!("CPU {cp} {ct}")
-            } else {
-                format!("CPU {cp} {ct} {cf}")
-            };
+            if blocks.ram {
+                let ram_top = s
+                    .ram_pct
+                    .map(|p| format!("RAM {p}%"))
+                    .unwrap_or_else(|| "RAM --".into());
+                let ram_bot = s
+                    .ram_used_mb
+                    .map(|mb| format!("{:.1} GB", mb as f32 / 1024.0))
+                    .unwrap_or_default();
+                draw_text(
+                    rt,
+                    brush,
+                    &shared.text.small,
+                    RectF::new(x, row1_y, 72.0 * scale, 18.0 * scale).d2d(),
+                    &ram_top,
+                    text_col,
+                );
+                if !blocks.inline {
+                    draw_text(
+                        rt,
+                        brush,
+                        &shared.text.small,
+                        RectF::new(x, row2_y, 72.0 * scale, 18.0 * scale).d2d(),
+                        &ram_bot,
+                        muted_col,
+                    );
+                }
+                x += 78.0 * scale;
+            }
 
-            let ram_str = match (s.ram_pct, s.ram_used_mb) {
-                (Some(pct), Some(mb)) => format!("RAM {pct}% ({:.1}G)", mb as f32 / 1024.0),
-                (Some(pct), None) => format!("RAM {pct}%"),
-                _ => String::new(),
-            };
-            let bat_str = match s.battery.discharge_watts_x100 {
-                Some(w) if w > 0 => format!("+{:.1}W", w as f32 / 100.0),
-                Some(w) if w < 0 => format!("-{:.1}W", (-w) as f32 / 100.0),
-                _ => s
+            if blocks.battery {
+                let bat_pct = s
                     .battery
                     .percent
                     .map(|p| format!("Bat {p}%"))
-                    .unwrap_or_default(),
-            };
-            (cl, gp, (ram_str, bat_str))
+                    .unwrap_or_else(|| "Bat --".into());
+                let bat_w = match s.battery.discharge_watts_x100 {
+                    Some(w) if w > 0 => format!("+{:.1}W", w as f32 / 100.0),
+                    Some(w) if w < 0 => format!("-{:.1}W", (-w) as f32 / 100.0),
+                    _ => if s.battery.ac_online { "AC" } else { "DC" }.into(),
+                };
+                draw_text(
+                    rt,
+                    brush,
+                    &shared.text.small,
+                    RectF::new(x, row1_y, 52.0 * scale, 18.0 * scale).d2d(),
+                    &bat_pct,
+                    text_col,
+                );
+                if !blocks.inline {
+                    draw_text(
+                        rt,
+                        brush,
+                        &shared.text.small,
+                        RectF::new(x, row2_y, 52.0 * scale, 18.0 * scale).d2d(),
+                        &bat_w,
+                        muted_col,
+                    );
+                }
+            }
         } else {
-            (
-                "CPU --".into(),
-                "GPU --".into(),
-                (String::new(), String::new()),
-            )
-        };
-
-        // Column 2: CPU + GPU rows
-        let stats_x = 58.0 * scale;
-        let stats_w = if mode == OverlayMode::Light {
-            190.0 * scale
-        } else {
-            198.0 * scale
-        };
-        draw_text(
-            rt,
-            brush,
-            &shared.text.small,
-            RectF::new(stats_x, 9.0 * scale, stats_w, 18.0 * scale).d2d(),
-            &cpu_line,
-            cpu_col,
-        );
-        draw_text(
-            rt,
-            brush,
-            &shared.text.small,
-            RectF::new(stats_x, 29.0 * scale, stats_w, 18.0 * scale).d2d(),
-            &gpu_line,
-            gpu_col,
-        );
-
-        // Column 3 (Default / Full): 48-sample live sparkline chart
-        if mode != OverlayMode::Light {
-            let chart_rc = RectF::new(262.0 * scale, 10.0 * scale, 114.0 * scale, 36.0 * scale);
-            fill_round_rect(
-                rt,
-                brush,
-                chart_rc.d2d(),
-                4.0,
-                with_alpha(rgba(255, 255, 255, 1.0), 0.04),
-            );
-            draw_sparkline(rt, brush, chart_rc, &cpu_hist, cpu_col);
-            draw_sparkline(rt, brush, chart_rc, &gpu_hist, gpu_col);
-        }
-
-        // Column 4 (Full): RAM + Battery W
-        if mode == OverlayMode::Full {
             draw_text(
                 rt,
                 brush,
                 &shared.text.small,
-                RectF::new(384.0 * scale, 9.0 * scale, 88.0 * scale, 18.0 * scale).d2d(),
-                &extra_line.0,
-                text_col,
-            );
-            draw_text(
-                rt,
-                brush,
-                &shared.text.small,
-                RectF::new(384.0 * scale, 29.0 * scale, 88.0 * scale, 18.0 * scale).d2d(),
-                &extra_line.1,
+                RectF::new(x, row1_y, 120.0 * scale, 18.0 * scale).d2d(),
+                "Reading sensors...",
                 muted_col,
             );
         }
@@ -684,16 +1019,26 @@ unsafe extern "system" fn overlay_wndproc(
         }
         WM_TIMER => {
             if wparam.0 == IDT_OVERLAY {
-                let visible = {
+                let (visible, auto_hidden) = {
                     let mut st = state.borrow_mut();
                     if st.visible {
                         st.refresh_tick();
                     }
-                    st.visible
+                    (st.visible, st.auto_hidden)
                 };
                 if visible {
                     unsafe {
-                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        let _ = ShowWindow(
+                            hwnd,
+                            if auto_hidden {
+                                SW_HIDE
+                            } else {
+                                SW_SHOWNOACTIVATE
+                            },
+                        );
+                        if !auto_hidden {
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
                     }
                 }
             } else if wparam.0 == IDT_DRAG_POLL {
@@ -713,6 +1058,23 @@ unsafe extern "system" fn overlay_wndproc(
                     unsafe {
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MBUTTONDOWN => {
+            if drag_keys_down() {
+                {
+                    let mut st = state.borrow_mut();
+                    st.scale_pct = 100;
+                    if let Ok(mut cfg) = AppConfig::global().lock() {
+                        cfg.set_i64("overlay_scale", 100);
+                        let _ = cfg.flush();
+                    }
+                    st.resize_in_place();
+                }
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             }
             LRESULT(0)
@@ -763,7 +1125,7 @@ unsafe extern "system" fn overlay_wndproc(
                         ny,
                         0,
                         0,
-                        SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
+                        SWP_NOACTIVATE | SWP_NOSIZE,
                     );
                 }
             }
@@ -783,10 +1145,12 @@ unsafe extern "system" fn overlay_wndproc(
                         && (cursor.y - st.drag_cursor_start.y).abs() <= 4;
                     if clicked {
                         st.mode = st.mode.next();
+                        let mode_val = st.mode as i64;
                         if let Ok(mut cfg) = AppConfig::global().lock() {
-                            cfg.set_i64("overlay_mode", st.mode as i64);
+                            cfg.set_i64("overlay_mode", mode_val);
                             let _ = cfg.flush();
                         }
+                        st.blocks = OverlayBlocks::load(st.mode);
                         st.resize_in_place();
                     } else {
                         let mut rc = RECT::default();
@@ -799,7 +1163,6 @@ unsafe extern "system" fn overlay_wndproc(
                             let _ = cfg.flush();
                         }
                     }
-                    let _ = st.effective_scale();
                 }
                 was
             };
@@ -816,7 +1179,7 @@ unsafe extern "system" fn overlay_wndproc(
             {
                 let mut st = state.borrow_mut();
                 let step = if delta > 0 { 10 } else { -10 };
-                st.scale_pct = (st.scale_pct + step).clamp(70, 180);
+                st.scale_pct = (st.scale_pct + step).clamp(50, 180);
                 if let Ok(mut cfg) = AppConfig::global().lock() {
                     cfg.set_i64("overlay_scale", st.scale_pct);
                     let _ = cfg.flush();
@@ -846,11 +1209,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn overlay_size_scales_with_mode_and_percent() {
-        assert_eq!(overlay_dip_size(OverlayMode::Light, 100), (260.0, 56.0));
-        assert_eq!(overlay_dip_size(OverlayMode::Default, 100), (390.0, 56.0));
-        assert_eq!(overlay_dip_size(OverlayMode::Full, 100), (480.0, 56.0));
-        assert_eq!(overlay_dip_size(OverlayMode::Default, 150), (585.0, 84.0));
+    fn overlay_size_adapts_to_enabled_blocks_and_scale() {
+        let blocks = OverlayBlocks {
+            fps: true,
+            temp: true,
+            fans: true,
+            chart: true,
+            power: true,
+            usage: false,
+            ram: false,
+            battery: false,
+            labels: false,
+            inline: false,
+        };
+        let (w1, h1) = overlay_dip_size(blocks, 100);
+        let (w2, h2) = overlay_dip_size(blocks, 150);
+        assert!(w1 > 300.0 && h1 == 54.0);
+        assert_eq!((w2, h2), ((w1 * 1.5).round(), (h1 * 1.5).round()));
+    }
+
+    #[test]
+    fn mode_cycles_in_ghelper_order() {
+        assert_eq!(OverlayMode::Light.next(), OverlayMode::Default);
+        assert_eq!(OverlayMode::Default.next(), OverlayMode::Full);
+        assert_eq!(OverlayMode::Full.next(), OverlayMode::Complete);
+        assert_eq!(OverlayMode::Complete.next(), OverlayMode::Light);
     }
 
     #[test]

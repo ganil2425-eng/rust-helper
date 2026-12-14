@@ -52,6 +52,7 @@ use crate::ui::d2d::{
 };
 use crate::ui::extra_window::ExtraWindow;
 use crate::ui::overlay::HardwareOverlay;
+use crate::ui::overlay_config::OverlayConfigWindow;
 use crate::ui::power_window::{PowerWindow, WM_APP_SYNC_FROM_CHILD};
 use crate::ui::theme::{current_theme, rgba, with_alpha};
 use crate::ui::toast::ToastWindow;
@@ -118,6 +119,7 @@ struct MainState {
     toast: Option<ToastWindow>,
     power_win: Option<Rc<PowerWindow>>,
     extra_win: Option<Rc<ExtraWindow>>,
+    overlay_cfg_win: Option<Rc<OverlayConfigWindow>>,
     overlay: Option<Rc<HardwareOverlay>>,
     power_watcher: Option<PowerWatcher>,
     _wmi_watcher: Option<WmiEventWatcher>,
@@ -240,6 +242,7 @@ impl MainState {
         ));
         let bw4 = (inner_w - 20.0 - 24.0) / 4.0;
         let b1_y = c1_y + 32.0;
+        let power_open = self.power_win.as_ref().is_some_and(|p| p.is_visible());
         let perf_specs = [
             (
                 ActionId::PerfSilent,
@@ -259,7 +262,12 @@ impl MainState {
                 self.perf_mode == 1,
                 theme.accent_turbo,
             ),
-            (ActionId::OpenPower, "Power", false, theme.accent_custom),
+            (
+                ActionId::OpenPower,
+                "⚙ Power",
+                power_open,
+                theme.accent_custom,
+            ),
         ];
         for (i, (id, label, active, accent)) in perf_specs.into_iter().enumerate() {
             self.buttons.push(ButtonItem {
@@ -411,6 +419,7 @@ impl MainState {
             accent: theme.accent_standard,
             swatch: None,
         });
+        let extra_open = self.extra_win.as_ref().is_some_and(|e| e.is_visible());
         self.buttons.push(ButtonItem {
             id: ActionId::OpenExtra,
             rect: RectF::new(
@@ -419,9 +428,9 @@ impl MainState {
                 kb_w_extra,
                 34.0,
             ),
-            label: "Extra".into(),
+            label: "⚙ Extra".into(),
             subtitle: None,
-            active: false,
+            active: extra_open,
             accent: theme.accent_custom,
             swatch: None,
         });
@@ -486,7 +495,7 @@ impl MainState {
         let foot_y = c5_y + c5_h + 12.0;
         self.buttons.push(ButtonItem {
             id: ActionId::ToggleStartup,
-            rect: RectF::new(pad, foot_y, 126.0, 30.0),
+            rect: RectF::new(pad, foot_y, 122.0, 30.0),
             label: if self.startup_enabled {
                 "✓ Run on Startup"
             } else {
@@ -499,18 +508,27 @@ impl MainState {
             swatch: None,
         });
         let overlay_active = self.overlay.as_ref().is_some_and(|o| o.is_visible());
+        let overlay_cfg_open = self
+            .overlay_cfg_win
+            .as_ref()
+            .is_some_and(|c| c.is_visible());
         self.buttons.push(ButtonItem {
             id: ActionId::OpenOverlay,
-            rect: RectF::new(pad + 132.0, foot_y, 70.0, 30.0),
-            label: "Overlay".into(),
+            rect: RectF::new(pad + 128.0, foot_y, 82.0, 30.0),
+            label: if overlay_active {
+                "✓ Overlay"
+            } else {
+                "⚙ Overlay"
+            }
+            .into(),
             subtitle: None,
-            active: overlay_active,
+            active: overlay_active || overlay_cfg_open,
             accent: theme.accent_custom,
             swatch: None,
         });
         self.buttons.push(ButtonItem {
             id: ActionId::ToggleFnLock,
-            rect: RectF::new(pad + 208.0, foot_y, 82.0, 30.0),
+            rect: RectF::new(pad + 216.0, foot_y, 82.0, 30.0),
             label: if self.fn_lock {
                 "✓ FN-Lock"
             } else {
@@ -1004,6 +1022,7 @@ pub fn run_gui(
         toast,
         power_win: None,
         extra_win: None,
+        overlay_cfg_win: None,
         overlay: None,
         power_watcher: None,
         _wmi_watcher: None,
@@ -1101,8 +1120,17 @@ pub fn run_gui(
         st.power_win =
             PowerWindow::create(hwnd, Rc::clone(&shared_c), &st.worker, max_hz).map(Rc::new);
         st.extra_win = ExtraWindow::create(hwnd, Rc::clone(&shared_c), &st.worker).map(Rc::new);
-        st.overlay = HardwareOverlay::create(shared_c, Arc::clone(&st.acpi), Arc::clone(&st.nvml))
-            .map(Rc::new);
+        let ov = HardwareOverlay::create(
+            Rc::clone(&shared_c),
+            Arc::clone(&st.acpi),
+            Arc::clone(&st.nvml),
+        )
+        .map(Rc::new);
+        if let Some(ref ov_rc) = ov {
+            st.overlay_cfg_win =
+                OverlayConfigWindow::create(hwnd, shared_c, Rc::clone(ov_rc)).map(Rc::new);
+        }
+        st.overlay = ov;
         st._wmi_watcher = Some(WmiEventWatcher::spawn_to_hwnd(hwnd, WM_APP_WMI_EVENT));
         st.sync_idle_timer();
     }
@@ -1213,10 +1241,11 @@ fn show_popup(state: &RefCell<MainState>) {
 }
 
 fn hide_popup(state: &RefCell<MainState>) {
-    let (hwnd, pwin, ewin) = {
+    let (hwnd, pwin, ewin, ocfg) = {
         let mut st = state.borrow_mut();
         let pw = st.power_win.clone();
         let ew = st.extra_win.clone();
+        let oc = st.overlay_cfg_win.clone();
         if !st.visible {
             return;
         }
@@ -1228,7 +1257,7 @@ fn hide_popup(state: &RefCell<MainState>) {
         st.kb_dropdown = None;
         st.hovered_kb_drop = None;
         st.canvas.drop_target();
-        (st.hwnd, pw, ew)
+        (st.hwnd, pw, ew, oc)
     };
 
     if let Some(pw) = pwin {
@@ -1236,6 +1265,9 @@ fn hide_popup(state: &RefCell<MainState>) {
     }
     if let Some(ew) = ewin {
         ew.hide();
+    }
+    if let Some(oc) = ocfg {
+        oc.hide();
     }
     unsafe {
         let _ = KillTimer(Some(hwnd), IDT_SENSOR);
@@ -1246,33 +1278,87 @@ fn hide_popup(state: &RefCell<MainState>) {
 }
 
 fn toggle_power_window(state: &RefCell<MainState>) {
-    let (hwnd, mode, pwin, ewin) = {
+    let (hwnd, mode, pwin, ewin, ocfg) = {
         let st = state.borrow();
         (
             st.hwnd,
             st.perf_mode,
             st.power_win.clone(),
             st.extra_win.clone(),
+            st.overlay_cfg_win.clone(),
         )
     };
     if let Some(ew) = ewin {
         ew.hide();
     }
+    if let Some(oc) = ocfg {
+        oc.hide();
+    }
     if let Some(pw) = pwin {
         pw.toggle(hwnd, mode);
+    }
+    let mut st = state.borrow_mut();
+    st.rebuild_layout();
+    if st.visible {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
     }
 }
 
 fn toggle_extra_window(state: &RefCell<MainState>) {
-    let (hwnd, pwin, ewin) = {
+    let (hwnd, pwin, ewin, ocfg) = {
         let st = state.borrow();
-        (st.hwnd, st.power_win.clone(), st.extra_win.clone())
+        (
+            st.hwnd,
+            st.power_win.clone(),
+            st.extra_win.clone(),
+            st.overlay_cfg_win.clone(),
+        )
+    };
+    if let Some(pw) = pwin {
+        pw.hide();
+    }
+    if let Some(oc) = ocfg {
+        oc.hide();
+    }
+    if let Some(ew) = ewin {
+        ew.toggle(hwnd);
+    }
+    let mut st = state.borrow_mut();
+    st.rebuild_layout();
+    if st.visible {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+fn toggle_overlay_config(state: &RefCell<MainState>) {
+    let (hwnd, pwin, ewin, ocfg) = {
+        let st = state.borrow();
+        (
+            st.hwnd,
+            st.power_win.clone(),
+            st.extra_win.clone(),
+            st.overlay_cfg_win.clone(),
+        )
     };
     if let Some(pw) = pwin {
         pw.hide();
     }
     if let Some(ew) = ewin {
-        ew.toggle(hwnd);
+        ew.hide();
+    }
+    if let Some(oc) = ocfg {
+        oc.toggle(hwnd);
+    }
+    let mut st = state.borrow_mut();
+    st.rebuild_layout();
+    if st.visible {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
     }
 }
 
@@ -1851,7 +1937,7 @@ unsafe extern "system" fn main_wndproc(
                 } else if action == ActionId::OpenExtra {
                     toggle_extra_window(state);
                 } else if action == ActionId::OpenOverlay {
-                    toggle_overlay(state);
+                    toggle_overlay_config(state);
                 } else {
                     state.borrow_mut().execute_action(action);
                 }
@@ -1940,9 +2026,11 @@ unsafe extern "system" fn main_wndproc(
                     };
                     let power_open = st.power_win.as_ref().is_some_and(|p| p.is_visible());
                     let extra_open = st.extra_win.as_ref().is_some_and(|e| e.is_visible());
+                    let ocfg_open = st.overlay_cfg_win.as_ref().is_some_and(|c| c.is_visible());
                     if !st.modal_open
                         && !power_open
                         && !extra_open
+                        && !ocfg_open
                         && st.visible
                         && !st.topmost
                         && now.saturating_sub(st.last_shown_ms) >= 250

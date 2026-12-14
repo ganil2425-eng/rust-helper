@@ -4,6 +4,7 @@ pub mod etw_fps;
 pub mod extra_window;
 pub mod main_window;
 pub mod overlay;
+pub mod overlay_config;
 pub mod power_window;
 pub mod theme;
 pub mod toast;
