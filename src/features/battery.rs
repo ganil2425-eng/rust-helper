@@ -2,14 +2,26 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO, SP_DEVICE_INTERFACE_DATA,
+    SP_DEVICE_INTERFACE_DETAIL_DATA_W, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces,
+    SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
+};
+use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::core::{GUID, PCWSTR};
 
 use crate::acpi::AcpiBackend;
 use crate::acpi::constants::BATTERY_LIMIT;
 use crate::config::AppConfig;
 use crate::log;
-use crate::platform::win32;
+use crate::platform::win32::{self, OwnedHandle};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BatteryStatus {
@@ -89,7 +101,10 @@ pub fn read_battery_status(acpi: &dyn AcpiBackend) -> BatteryStatus {
     let ac_online = sps.ACLineStatus == 1;
     let percent = (sps.BatteryLifePercent <= 100).then_some(sps.BatteryLifePercent);
     let charging = (sps.BatteryFlag & 8) != 0;
-    let discharge_watts_x100 = acpi.get_battery_discharge().map(|w| (w * 100.0) as i32);
+    let discharge_watts_x100 = acpi
+        .get_battery_discharge()
+        .map(|w| (w * 100.0).round() as i32)
+        .or_else(read_native_battery_rate_x100);
 
     BatteryStatus {
         ac_online,
@@ -97,6 +112,196 @@ pub fn read_battery_status(acpi: &dyn AcpiBackend) -> BatteryStatus {
         charging,
         discharge_watts_x100,
     }
+}
+
+static GUID_DEVINTERFACE_BATTERY: GUID = GUID::from_u128(0x72631e54_78a4_11d0_bcf7_00aa00b7b32a);
+const IOCTL_BATTERY_QUERY_TAG: u32 = 0x0029_4040;
+const IOCTL_BATTERY_QUERY_STATUS: u32 = 0x0029_404C;
+
+#[repr(C)]
+#[derive(Default)]
+struct BatteryWaitStatus {
+    battery_tag: u32,
+    timeout: u32,
+    power_state: u32,
+    low_capacity: u32,
+    high_capacity: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct BatteryQueryStatus {
+    power_state: u32,
+    capacity: u32,
+    voltage: i32,
+    rate: i32,
+}
+
+static BATTERY_PATH_CACHE: OnceLock<Mutex<Option<Vec<u16>>>> = OnceLock::new();
+
+fn find_battery_device_path() -> Option<Vec<u16>> {
+    let cache = BATTERY_PATH_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some(ref cached) = *guard
+    {
+        return Some(cached.clone());
+    }
+
+    let info = unsafe {
+        SetupDiGetClassDevsW(
+            Some(&raw const GUID_DEVINTERFACE_BATTERY),
+            None,
+            None,
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        )
+    }
+    .ok()?;
+    struct DevInfoGuard(HDEVINFO);
+    impl Drop for DevInfoGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = SetupDiDestroyDeviceInfoList(self.0);
+            }
+        }
+    }
+    let _guard = DevInfoGuard(info);
+
+    let mut did = SP_DEVICE_INTERFACE_DATA {
+        cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        SetupDiEnumDeviceInterfaces(
+            info,
+            None,
+            &raw const GUID_DEVINTERFACE_BATTERY,
+            0,
+            &raw mut did,
+        )
+    }
+    .ok()?;
+
+    let mut required = 0u32;
+    let _ = unsafe {
+        SetupDiGetDeviceInterfaceDetailW(
+            info,
+            &raw const did,
+            None,
+            0,
+            Some(&raw mut required),
+            None,
+        )
+    };
+    if required < 8 {
+        return None;
+    }
+
+    let words = (required as usize).div_ceil(4);
+    let mut raw_buf = vec![0u32; words];
+    raw_buf[0] = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+    let detail_ptr = raw_buf
+        .as_mut_ptr()
+        .cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
+    unsafe {
+        SetupDiGetDeviceInterfaceDetailW(
+            info,
+            &raw const did,
+            Some(detail_ptr),
+            required,
+            None,
+            None,
+        )
+    }
+    .ok()?;
+
+    let u16_slice = unsafe {
+        std::slice::from_raw_parts(
+            raw_buf.as_ptr().cast::<u16>().add(2),
+            (required as usize / 2).saturating_sub(2),
+        )
+    };
+    let len = u16_slice
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(u16_slice.len());
+    let mut wide = u16_slice[..len].to_vec();
+    wide.push(0);
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(wide.clone());
+    }
+    Some(wide)
+}
+
+fn read_native_battery_rate_x100() -> Option<i32> {
+    let wide = find_battery_device_path()?;
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    };
+    let Ok(raw_handle) = handle else {
+        if let Some(cache) = BATTERY_PATH_CACHE.get()
+            && let Ok(mut guard) = cache.lock()
+        {
+            *guard = None;
+        }
+        return None;
+    };
+    let owned = OwnedHandle(raw_handle);
+    if !owned.is_valid() {
+        return None;
+    }
+
+    let timeout = 0u32;
+    let mut tag = 0u32;
+    let mut bytes = 0u32;
+    unsafe {
+        DeviceIoControl(
+            owned.0,
+            IOCTL_BATTERY_QUERY_TAG,
+            Some((&raw const timeout).cast()),
+            4,
+            Some((&raw mut tag).cast()),
+            4,
+            Some(&raw mut bytes),
+            None,
+        )
+    }
+    .ok()?;
+    if tag == 0 {
+        return None;
+    }
+
+    let wait = BatteryWaitStatus {
+        battery_tag: tag,
+        ..Default::default()
+    };
+    let mut status = BatteryQueryStatus::default();
+    unsafe {
+        DeviceIoControl(
+            owned.0,
+            IOCTL_BATTERY_QUERY_STATUS,
+            Some((&raw const wait).cast()),
+            std::mem::size_of::<BatteryWaitStatus>() as u32,
+            Some((&raw mut status).cast()),
+            std::mem::size_of::<BatteryQueryStatus>() as u32,
+            Some(&raw mut bytes),
+            None,
+        )
+    }
+    .ok()?;
+
+    if status.rate == i32::MIN || status.rate == 0 {
+        return None;
+    }
+    Some(status.rate / 10)
 }
 
 pub fn is_ac_online() -> bool {

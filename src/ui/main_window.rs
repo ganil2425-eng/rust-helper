@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute,
@@ -11,24 +11,22 @@ use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::INFINITE;
-use windows::Win32::UI::Controls::Dialogs::{
-    CC_ANYCOLOR, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW,
-};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA,
-    GetWindowLongPtrW, HTCAPTION, KillTimer, MB_ICONWARNING, MB_OK, MWMO_INPUTAVAILABLE,
-    MessageBoxW, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostQuitMessage,
-    QS_ALLINPUT, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SWP_NOZORDER,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
-    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCLBUTTONDOWN,
-    WM_PAINT, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetWindowLongPtrW, HTCAPTION, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW, MB_ICONWARNING,
+    MB_OK, MWMO_INPUTAVAILABLE, MessageBoxW, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
+    PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE, SW_SHOW,
+    SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_COMMAND,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCCREATE, WM_NCLBUTTONDOWN, WM_PAINT, WM_POWERBROADCAST, WM_QUIT,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows::core::w;
 
@@ -46,6 +44,7 @@ use crate::platform::power_events::{
 };
 use crate::platform::startup;
 use crate::platform::win32::{self, SingleInstanceGuard};
+use crate::ui::color_picker;
 use crate::ui::d2d::{
     AnimationEngine, D2dShared, HwndCanvas, draw_round_rect, draw_text, fill_round_rect,
 };
@@ -66,8 +65,9 @@ const IDT_SENSOR: usize = 101;
 const IDT_ANIM: usize = 102;
 
 const CARD_DIP_W: f32 = 420.0;
-const CARD_DIP_H: f32 = 584.0;
+const CARD_DIP_H: f32 = 578.0;
 const BATTERY_STEPS: [i64; 6] = [60, 65, 70, 75, 80, 100];
+const KB_BRIGHT_STEPS: [i64; 4] = [0, 1, 2, 3];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RectI {
@@ -100,7 +100,9 @@ struct MainState {
     last_shown_ms: u64,
     last_lost_focus_ms: u64,
     hovered: Option<ActionId>,
+    hover_slider: bool,
     dragging_battery: bool,
+    dragging_kb: bool,
     tracking_mouse: bool,
     perf_mode: i32,
     gpu_mode: GpuMode,
@@ -119,6 +121,7 @@ struct MainState {
     topmost: bool,
     modal_open: bool,
     buttons: Vec<ButtonItem>,
+    kb_slider: SliderItem,
     battery_slider: SliderItem,
     header_rect: RectF,
     cards: Vec<(RectF, String, String)>,
@@ -159,8 +162,7 @@ impl MainState {
             self.nvml.as_ref(),
             &mut self.cpu_tracker,
         ));
-        let (cpu_line, gpu_line, bat_line) = self.format_telemetry_lines();
-        let tip = format!("{cpu_line}\n{gpu_line}\n{bat_line}");
+        let tip = self.format_tray_tooltip();
         if let Some(ref mut tray) = self.tray {
             tray.add_or_update(&tip);
         }
@@ -302,9 +304,9 @@ impl MainState {
             });
         }
 
-        // Card 4: Laptop Keyboard (Mode / RGB Picker / Speed / Extra + 4-level Brightness bar)
+        // Card 4: Laptop Keyboard (Mode / RGB Picker / Speed / Extra + 0..3 Brightness Slider)
         let c4_y = c3_y + c3_h + 10.0;
-        let c4_h = 114.0;
+        let c4_h = 108.0;
         let bright_label = match self.kb_brightness {
             0 => "Backlight: Off (0/3)",
             1 => "Backlight: Low (1/3)",
@@ -366,25 +368,14 @@ impl MainState {
             swatch: None,
         });
 
-        let b4_y2 = c4_y + 72.0;
-        let bw4_kb = (inner_w - 20.0 - 24.0) / 4.0;
-        let bright_specs = [
-            (ActionId::KbBright0, "Off", 0u8),
-            (ActionId::KbBright1, "Low", 1u8),
-            (ActionId::KbBright2, "Med", 2u8),
-            (ActionId::KbBright3, "High", 3u8),
-        ];
-        for (i, (id, label, lvl)) in bright_specs.into_iter().enumerate() {
-            self.buttons.push(ButtonItem {
-                id,
-                rect: RectF::new(kb_x + i as f32 * (bw4_kb + 8.0), b4_y2, bw4_kb, 30.0),
-                label: label.into(),
-                subtitle: None,
-                active: self.kb_brightness == lvl,
-                accent: theme.accent_standard,
-                swatch: None,
-            });
-        }
+        self.kb_slider = SliderItem {
+            rect: RectF::new(kb_x, c4_y + 72.0, inner_w - 20.0, 28.0),
+            min: 0,
+            max: 3,
+            value: i64::from(self.kb_brightness),
+            steps: &KB_BRIGHT_STEPS,
+            accent: theme.accent_standard,
+        };
 
         // Card 5: Battery Charge Limit
         let c5_y = c4_y + c4_h + 10.0;
@@ -489,7 +480,10 @@ impl MainState {
         let cpu_line = format!("CPU {cpu_pct}{cpu_t} · {cpu_f}");
 
         let gpu_line = if s.gpu.asleep {
-            "GPU: Asleep".into()
+            match sensors::format_fan_speed(s.gpu_fan_raw, FX506HF_FAN_MAX_GPU, true) {
+                Some(gf) => format!("GPU: Asleep · {gf}"),
+                None => "GPU: Asleep".into(),
+            }
         } else {
             let gp = if self.show_usage {
                 s.gpu
@@ -519,11 +513,75 @@ impl MainState {
             .battery
             .discharge_watts_x100
             .filter(|&w| w != 0)
-            .map(|w| format!(" · {:.1}W", w as f32 / 100.0))
+            .map(|w| {
+                let watts = w as f32 / 100.0;
+                if watts > 0.0 {
+                    format!(" · +{watts:.1}W")
+                } else {
+                    format!(" · {watts:.1}W")
+                }
+            })
             .unwrap_or_default();
         let bat_line = format!("{bat_pct} ({src}){rate}");
 
         (cpu_line, gpu_line, bat_line)
+    }
+
+    fn format_tray_tooltip(&self) -> String {
+        let Some(ref s) = self.sensors else {
+            return "Rust Helper — FX506HF".into();
+        };
+        let cpu_pct = if self.show_usage {
+            s.cpu_usage_pct
+                .map(|p| format!("{p}% "))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let cpu_t = s
+            .cpu_temp_c
+            .map(|c| format!("{:.0}°C ", c))
+            .unwrap_or_default();
+        let cpu_f = sensors::format_fan_speed(s.cpu_fan_raw, FX506HF_FAN_MAX_CPU, true)
+            .map(|f| format!("Fan: {f}"))
+            .unwrap_or_default();
+
+        let gpu_part = if s.gpu.asleep {
+            let gf = sensors::format_fan_speed(s.gpu_fan_raw, FX506HF_FAN_MAX_GPU, true)
+                .map(|f| format!(" · Fan: {f}"))
+                .unwrap_or_default();
+            format!("GPU Asleep{gf}")
+        } else {
+            let gp = if self.show_usage {
+                s.gpu
+                    .gpu_util_pct
+                    .map(|p| format!("{p}% "))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let gt = s.gpu.temp_c.map(|c| format!("{c}°C ")).unwrap_or_default();
+            let gf = sensors::format_fan_speed(s.gpu_fan_raw, FX506HF_FAN_MAX_GPU, true)
+                .map(|f| format!("Fan: {f}"))
+                .unwrap_or_default();
+            format!("GPU {gp}{gt}{gf}")
+        };
+
+        let bat_part = match s.battery.discharge_watts_x100 {
+            Some(w) if w > 0 => format!("Charging: {:.1}W", w as f32 / 100.0),
+            Some(w) if w < 0 => format!("Discharging: {:.1}W", (-w) as f32 / 100.0),
+            _ => s
+                .battery
+                .percent
+                .map(|p| format!("Battery: {p}%"))
+                .unwrap_or_default(),
+        };
+
+        if bat_part.is_empty() {
+            format!("CPU {cpu_pct}{cpu_t}{cpu_f}\n{gpu_part}")
+        } else {
+            format!("CPU {cpu_pct}{cpu_t}{cpu_f}\n{gpu_part}\n{bat_part}")
+        }
     }
 
     fn dpi_scale(&self) -> f32 {
@@ -611,10 +669,6 @@ impl MainState {
                 }
             }
             ActionId::KbColorPick => {}
-            ActionId::KbBright0 => self.set_kb_brightness(0),
-            ActionId::KbBright1 => self.set_kb_brightness(1),
-            ActionId::KbBright2 => self.set_kb_brightness(2),
-            ActionId::KbBright3 => self.set_kb_brightness(3),
             ActionId::OpenExtra => {
                 if let Some(ref t) = self.toast {
                     t.show("Extra Window (Phase 6)", 3);
@@ -715,22 +769,6 @@ impl MainState {
             t.show(&format!("Display {hz}Hz"), 1);
         }
     }
-
-    fn set_kb_brightness(&mut self, level: u8) {
-        let clamped = level.min(3);
-        self.kb_brightness = clamped;
-        self.worker
-            .send(HwCommand::SetTufBrightness { level: clamped });
-        if let Some(ref t) = self.toast {
-            let label = match clamped {
-                0 => "Keyboard Off (0/3)",
-                1 => "Keyboard Low (1/3)",
-                2 => "Keyboard Med (2/3)",
-                _ => "Keyboard High (3/3)",
-            };
-            t.show(label, 1);
-        }
-    }
 }
 
 fn packed_rgb_to_d2d(packed: u32) -> D2D1_COLOR_F {
@@ -771,10 +809,12 @@ pub fn run_gui(
         return;
     };
     let class_name = w!("RustHelperMainClass");
+    let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(main_wndproc),
         hInstance: hinst.into(),
+        hCursor: arrow,
         lpszClassName: class_name,
         ..Default::default()
     };
@@ -798,7 +838,9 @@ pub fn run_gui(
         last_shown_ms: 0,
         last_lost_focus_ms: 0,
         hovered: None,
+        hover_slider: false,
         dragging_battery: false,
+        dragging_kb: false,
         tracking_mouse: false,
         perf_mode: 0,
         gpu_mode: GpuMode::Standard,
@@ -817,6 +859,14 @@ pub fn run_gui(
         topmost: false,
         modal_open: false,
         buttons: Vec::new(),
+        kb_slider: SliderItem {
+            rect: RectF::new(0.0, 0.0, 100.0, 20.0),
+            min: 0,
+            max: 3,
+            value: 3,
+            steps: &KB_BRIGHT_STEPS,
+            accent: rgba(22, 150, 242, 1.0),
+        },
         battery_slider: SliderItem {
             rect: RectF::new(0.0, 0.0, 100.0, 20.0),
             min: 60,
@@ -839,7 +889,7 @@ pub fn run_gui(
             0,
             0,
             420,
-            584,
+            578,
             None,
             None,
             Some(hinst.into()),
@@ -946,6 +996,8 @@ fn show_popup(state: &RefCell<MainState>) {
         st.last_shown_ms = now;
         let bat_val = st.battery_slider.value as f32;
         st.anim.start("bat_slider", bat_val, bat_val, 0, now);
+        let kb_val = st.kb_slider.value as f32;
+        st.anim.start("kb_slider", kb_val, kb_val, 0, now);
         (st.hwnd, x, y, px_w, px_h)
     };
 
@@ -966,6 +1018,8 @@ fn hide_popup(state: &RefCell<MainState>) {
         }
         st.visible = false;
         st.dragging_battery = false;
+        st.dragging_kb = false;
+        st.hover_slider = false;
         st.hovered = None;
         st.canvas.drop_target();
         st.hwnd
@@ -980,46 +1034,22 @@ fn hide_popup(state: &RefCell<MainState>) {
 }
 
 fn pick_keyboard_color(state: &RefCell<MainState>) {
-    let (hwnd, current_rgb) = {
+    let (hwnd, shared, current_rgb, tx) = {
         let mut st = state.borrow_mut();
         st.modal_open = true;
-        (st.hwnd, st.kb_color)
+        (
+            st.hwnd,
+            Rc::clone(&st.shared),
+            st.kb_color,
+            st.worker.sender(),
+        )
     };
 
-    let init_ref = COLORREF(
-        ((current_rgb & 0xFF) << 16) | (current_rgb & 0xFF00) | ((current_rgb >> 16) & 0xFF),
-    );
-    let mut cust_colors: [COLORREF; 16] = [
-        COLORREF(0x00FF_FFFF),
-        COLORREF(0x00F2_9616),
-        COLORREF(0x0091_D210),
-        COLORREF(0x0057_47FF),
-        COLORREF(0x000B_9EF5),
-        COLORREF(0x00FF_E500),
-        COLORREF(0x00F7_55A8),
-        COLORREF(0x0080_00FF),
-        COLORREF(0x00FF_8000),
-        COLORREF(0x0000_FF80),
-        COLORREF(0x0000_80FF),
-        COLORREF(0x00FF_FF80),
-        COLORREF(0x00C0_C0C0),
-        COLORREF(0x0080_8080),
-        COLORREF(0x0040_4040),
-        COLORREF(0x0000_0000),
-    ];
-
-    let mut cc = CHOOSECOLORW {
-        lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
-        hwndOwner: hwnd,
-        rgbResult: init_ref,
-        lpCustColors: cust_colors.as_mut_ptr(),
-        Flags: CC_RGBINIT | CC_FULLOPEN | CC_ANYCOLOR,
-        ..Default::default()
-    };
-
-    let picked = unsafe { ChooseColorW(&raw mut cc) }.as_bool().then(|| {
-        let cr = cc.rgbResult.0;
-        ((cr & 0xFF) << 16) | (cr & 0xFF00) | ((cr >> 16) & 0xFF)
+    let picked = color_picker::pick_color(hwnd, shared, current_rgb, move |rgb| {
+        if let Ok(mut cfg) = AppConfig::global().lock() {
+            cfg.set_i64("aura_color", i64::from(rgb));
+        }
+        let _ = tx.send(HwCommand::ApplyTufRgb);
     });
 
     {
@@ -1036,6 +1066,11 @@ fn pick_keyboard_color(state: &RefCell<MainState>) {
                 t.show("Keyboard Color Updated", 1);
             }
             st.rebuild_layout();
+        } else {
+            if let Ok(mut cfg) = AppConfig::global().lock() {
+                cfg.set_i64("aura_color", i64::from(current_rgb));
+            }
+            st.worker.send(HwCommand::ApplyTufRgb);
         }
     }
 
@@ -1073,12 +1108,14 @@ fn paint_main_window(hwnd: HWND, state: &RefCell<MainState>) {
     let shared = Rc::clone(&st.shared);
     let hovered = st.hovered;
     let bat_val = st.anim.value("bat_slider", st.battery_slider.value as f32);
+    let kb_val = st.anim.value("kb_slider", st.kb_slider.value as f32);
 
     let MainState {
         ref mut canvas,
         ref anim,
         ref cards,
         ref buttons,
+        ref kb_slider,
         ref battery_slider,
         ..
     } = *st;
@@ -1140,6 +1177,7 @@ fn paint_main_window(hwnd: HWND, state: &RefCell<MainState>) {
             );
         }
 
+        draw_slider(rt, brush, &theme, kb_slider, kb_val);
         draw_slider(rt, brush, &theme, battery_slider, bat_val);
 
         draw_text(
@@ -1197,6 +1235,24 @@ unsafe extern "system" fn main_wndproc(
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) as u32 == 1 {
+                let hand = state
+                    .try_borrow()
+                    .map(|st| {
+                        st.hovered.is_some()
+                            || st.hover_slider
+                            || st.dragging_battery
+                            || st.dragging_kb
+                    })
+                    .unwrap_or(false);
+                let _ = unsafe {
+                    SetCursor(LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }).ok())
+                };
+                return LRESULT(1);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_SIZE => {
             if let Ok(mut st) = state.try_borrow_mut() {
                 st.canvas.resize(hwnd);
@@ -1239,6 +1295,28 @@ unsafe extern "system" fn main_wndproc(
                 return LRESULT(0);
             }
 
+            if st.dragging_kb {
+                let snapped = st.kb_slider.value_from_x(dx).clamp(0, 3) as u8;
+                if snapped != st.kb_brightness {
+                    st.kb_slider.value = i64::from(snapped);
+                    st.kb_brightness = snapped;
+                    let now = unsafe { GetTickCount64() };
+                    st.anim
+                        .start("kb_slider", f32::from(snapped), f32::from(snapped), 0, now);
+                    st.worker
+                        .send(HwCommand::SetTufBrightness { level: snapped });
+                    st.rebuild_layout();
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                return LRESULT(0);
+            }
+
+            let over_slider =
+                st.battery_slider.rect.contains(dx, dy) || st.kb_slider.rect.contains(dx, dy);
+            st.hover_slider = over_slider;
+
             let hit = st
                 .buttons
                 .iter()
@@ -1258,11 +1336,16 @@ unsafe extern "system" fn main_wndproc(
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             }
+            let hand = hit.is_some() || over_slider;
+            let _ = unsafe {
+                SetCursor(LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }).ok())
+            };
             LRESULT(0)
         }
         WM_MOUSELEAVE_MSG => {
             let mut st = state.borrow_mut();
             st.tracking_mouse = false;
+            st.hover_slider = false;
             if let Some(prev) = st.hovered.take() {
                 let now = unsafe { GetTickCount64() };
                 st.anim.start(prev.anim_key(), 1.0, 0.0, 140, now);
@@ -1275,6 +1358,25 @@ unsafe extern "system" fn main_wndproc(
         }
         WM_LBUTTONDOWN => {
             let (dx, dy) = mouse_dip(&state.borrow(), lparam);
+            let hit_kb = state.borrow().kb_slider.rect.contains(dx, dy);
+            if hit_kb {
+                let mut st = state.borrow_mut();
+                st.dragging_kb = true;
+                let snapped = st.kb_slider.value_from_x(dx).clamp(0, 3) as u8;
+                st.kb_slider.value = i64::from(snapped);
+                st.kb_brightness = snapped;
+                let now = unsafe { GetTickCount64() };
+                st.anim
+                    .start("kb_slider", f32::from(snapped), f32::from(snapped), 0, now);
+                st.worker
+                    .send(HwCommand::SetTufBrightness { level: snapped });
+                st.rebuild_layout();
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                return LRESULT(0);
+            }
+
             let hit_slider = state.borrow().battery_slider.rect.contains(dx, dy);
             if hit_slider {
                 let mut st = state.borrow_mut();
@@ -1325,6 +1427,19 @@ unsafe extern "system" fn main_wndproc(
         }
         WM_LBUTTONUP => {
             let mut st = state.borrow_mut();
+            if st.dragging_kb {
+                st.dragging_kb = false;
+                let level = st.kb_brightness;
+                let label = match level {
+                    0 => "Keyboard Off (0/3)",
+                    1 => "Keyboard Low (1/3)",
+                    2 => "Keyboard Med (2/3)",
+                    _ => "Keyboard High (3/3)",
+                };
+                if let Some(ref t) = st.toast {
+                    t.show(label, 1);
+                }
+            }
             if st.dragging_battery {
                 st.dragging_battery = false;
                 let limit = st.charge_limit;

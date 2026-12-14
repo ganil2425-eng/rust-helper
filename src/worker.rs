@@ -108,6 +108,10 @@ impl HardwareWorker {
         let _ = self.tx.send(cmd);
     }
 
+    pub fn sender(&self) -> Sender<HwCommand> {
+        self.tx.clone()
+    }
+
     pub fn send_mode(&self, mode: i32) -> u64 {
         let generation = self.next_generation();
         self.send(HwCommand::ApplyMode { mode, generation });

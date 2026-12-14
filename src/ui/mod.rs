@@ -1,3 +1,4 @@
+pub mod color_picker;
 pub mod d2d;
 pub mod main_window;
 pub mod theme;

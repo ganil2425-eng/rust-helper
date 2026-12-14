@@ -31,7 +31,7 @@ A lightweight, pure-Rust, zero-runtime-dependency control tool for **ASUS TUF Ga
   - `RustHelper.exe --diag`: Safe read-only CLI probe for `FX506HF` temps, fan RPM, Eco flag, battery limit, and fan-curve support
 - [x] **Phase 3 — Performance Modes, Battery Limit & Display Refresh (`60/144Hz`)**
   - `src/features/modes.rs`: ACPI Performance Mode (`Silent`/`Balanced`/`Turbo`), `PowrProf` Windows Power Overlay/Plan, i5-11400H CPU Boost (`AC`/`DC`), GPU Thermal Target (`75–87°C`) & Dynamic Boost (`0–15W`), cancellable mode transitions
-  - `src/features/battery.rs`: Charge limit (`60–100%`, default `80%`), temporary 100% toggle, `GetSystemPowerStatus` + ACPI discharge rate, `powercfg /batteryreport`, `"charge"` boot task mode
+  - `src/features/battery.rs`: Charge limit (`60–100%`, default `80%`), temporary 100% toggle, `GetSystemPowerStatus` + ACPI & `IOCTL_BATTERY_QUERY_STATUS` native charge/discharge watts, `powercfg /batteryreport`, `"charge"` boot task mode
   - `src/features/display.rs` & `src/features/clamshell.rs`: `QueryDisplayConfig` eDP internal panel detection, `60/144Hz/Auto` refresh switching, PDH `\_TZ.THRM` CPU temperature fallback, and Clamshell lid policy
 - [x] **Phase 4 — D3cold-Safe GPU Control (`Eco/Standard/Optimized`) & TUF ACPI RGB**
   - `src/features/nvidia.rs`: Trusted `System32\nvml.dll` dynamic FFI (`temp`, `power`, `VRAM`, `utilization`, `locked clocks`, `running PIDs`) with clean handle shutdown
@@ -39,9 +39,9 @@ A lightweight, pure-Rust, zero-runtime-dependency control tool for **ASUS TUF Ga
   - `src/features/keyboard.rs` & `src/features/sensors.rs`: TUF ACPI RGB/Brightness/Power flags, `GetLastInputInfo` idle timeout, `GetSystemTimes` CPU%, `GlobalMemoryStatusEx` RAM%, fan RPM formatter (`58/60`)
 - [x] **Phase 5 — Tray Icon, Direct2D Main Popup Card & Toast OSD**
   - `src/ui/theme.rs` & `src/ui/d2d.rs`: Dark/Light theme (`AppsUseLightTheme` auto-detect), single-brush Direct2D/DirectWrite renderer, on-demand 60fps cubic ease-out `AnimationEngine` (0% CPU when idle)
-  - `src/ui/widgets.rs`: Single-source DPI-scaled layout & hit-testing, battery slider snapping (`60/65/70/75/80/100`)
-  - `src/ui/tray.rs` & `src/ui/toast.rs`: `Shell_NotifyIconW` tray icon (`RH`), `WM_TASKBARCREATED` recovery, native `HMENU` context menu, translucent fading Toast OSD pill
-  - `src/ui/main_window.rs`: `Asus Helper`-style FX506HF Main Popup Card (CPU/GPU % telemetry, Performance Mode, 3-button GPU Mode, 60/144Hz Screen, TUF Keyboard with `ChooseColorW` RGB picker + Aura Speed + `Off/Low/Med/High` brightness, Battery Slider, Startup with Task Scheduler + `HKCU\Run` fallback, Overlay, Quit — no Updates), on-demand 1000ms sensor timer + working-set trim on hide
+  - `src/ui/widgets.rs`: Single-source DPI-scaled layout & hit-testing, battery (`60/65/70/75/80/100`) & backlight (`0–3`) slider snapping
+  - `src/ui/tray.rs`, `src/ui/toast.rs` & `src/ui/color_picker.rs`: `Shell_NotifyIconW` tray icon (`RH`) with live hover telemetry tooltip & `Show CPU / GPU Usage (%)` toggle, `WM_TASKBARCREATED` recovery, translucent fading Toast OSD, and native Direct2D Dark Mode RGB Color Picker with live keyboard preview
+  - `src/ui/main_window.rs`: `Asus Helper`-style FX506HF Main Popup Card (CPU/GPU % telemetry + toggle, Performance Mode, 3-button GPU Mode, 60/144Hz Screen, TUF Keyboard with Dark RGB picker + Aura Speed + `0–3` Brightness Slider, Battery Slider + live Charging/Discharging watts, Startup with Task Scheduler + `HKCU\Run` fallback, Overlay, Quit — no Updates), `IDC_ARROW`/`IDC_HAND` cursors, on-demand 1000ms sensor timer + working-set trim on hide
 - [ ] **Phase 6 — Power/GPU Tuning Window, Extra Window & Software `Fn-Lock`**
 - [ ] **Phase 7 — Click-Through Hardware Overlay & On-Demand ETW FPS**
 
