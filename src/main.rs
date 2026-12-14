@@ -5,6 +5,7 @@ mod config;
 mod features;
 mod log;
 mod platform;
+mod ui;
 mod worker;
 
 use std::sync::Arc;
@@ -16,6 +17,8 @@ use features::nvidia::{NvmlBackend, SystemNvml};
 use features::{battery, display, gpu, modes, sensors};
 use platform::win32::{self, InstanceState};
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+use windows::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MessageBoxW};
+use windows::core::w;
 
 fn main() {
     win32::enable_trusted_dll_search();
@@ -42,7 +45,7 @@ fn main() {
         return;
     }
 
-    let _guard = match win32::try_acquire_single_instance() {
+    let guard = match win32::try_acquire_single_instance() {
         InstanceState::Primary(guard) => guard,
         InstanceState::AlreadyRunning => return,
     };
@@ -66,10 +69,24 @@ fn main() {
         log::write_line("ATKACPI connected and initialized");
     } else {
         log::write_line("ATKACPI not connected");
+        unsafe {
+            let _ = MessageBoxW(
+                None,
+                w!(
+                    "ASUS ACPI interface (\\\\.\\ATKACPI) was not found. Ensure ASUS System Control Interface v3 is installed."
+                ),
+                w!("Rust Helper"),
+                MB_OK | MB_ICONWARNING,
+            );
+        }
+        return;
     }
 
     let nvml: Arc<dyn NvmlBackend> = Arc::new(SystemNvml::new());
-    let _worker = worker::HardwareWorker::spawn(acpi, nvml);
+    let hw_worker = worker::HardwareWorker::spawn(Arc::clone(&acpi), Arc::clone(&nvml));
+    let start_minimized = args.iter().any(|a| a == "--minimized");
+
+    ui::main_window::run_gui(guard, acpi, nvml, hw_worker, start_minimized);
     win32::trim_working_set();
 }
 

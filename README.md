@@ -37,7 +37,11 @@ A lightweight, pure-Rust, zero-runtime-dependency control tool for **ASUS TUF Ga
   - `src/features/nvidia.rs`: Trusted `System32\nvml.dll` dynamic FFI (`temp`, `power`, `VRAM`, `utilization`, `locked clocks`, `running PIDs`) with clean handle shutdown
   - `src/features/gpu.rs`: `Eco`/`Standard`/`Optimized`, CfgMgr32 `DEVPKEY_Device_PowerData` `D3cold` guard (zero idle GPU wakeups!), driver error check, `Stop GPU Apps`
   - `src/features/keyboard.rs` & `src/features/sensors.rs`: TUF ACPI RGB/Brightness/Power flags, `GetLastInputInfo` idle timeout, `GetSystemTimes` CPU%, `GlobalMemoryStatusEx` RAM%, fan RPM formatter (`58/60`)
-- [ ] **Phase 5 — Tray Icon, Direct2D Main Popup Card & Toast OSD**
+- [x] **Phase 5 — Tray Icon, Direct2D Main Popup Card & Toast OSD**
+  - `src/ui/theme.rs` & `src/ui/d2d.rs`: Dark/Light theme (`AppsUseLightTheme` auto-detect), single-brush Direct2D/DirectWrite renderer, on-demand 60fps cubic ease-out `AnimationEngine` (0% CPU when idle)
+  - `src/ui/widgets.rs`: Single-source DPI-scaled layout & hit-testing, battery slider snapping (`60/65/70/75/80/100`)
+  - `src/ui/tray.rs` & `src/ui/toast.rs`: `Shell_NotifyIconW` tray icon (`RH`), `WM_TASKBARCREATED` recovery, native `HMENU` context menu, translucent fading Toast OSD pill
+  - `src/ui/main_window.rs`: `Asus Helper`-style FX506HF Main Popup Card (Performance Mode, GPU Mode, 60/144Hz Screen, TUF Keyboard, Battery Slider, Startup, Overlay, Quit — no Updates), on-demand 1000ms sensor timer + working-set trim on hide
 - [ ] **Phase 6 — Power/GPU Tuning Window, Extra Window & Software `Fn-Lock`**
 - [ ] **Phase 7 — Click-Through Hardware Overlay & On-Demand ETW FPS**
 
