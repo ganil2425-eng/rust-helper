@@ -1,4 +1,4 @@
-#![allow(dead_code)] // Full command set consumed in Phases 4-6
+#![allow(dead_code)] // Full command set consumed in Phases 5-6
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,8 +7,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::acpi::AcpiBackend;
-use crate::acpi::constants::GPU_ECO_ROG;
-use crate::features::{battery, display, modes};
+use crate::features::gpu::{self, GpuMode};
+use crate::features::nvidia::NvmlBackend;
+use crate::features::{battery, display, keyboard, modes};
 
 #[derive(Debug, Clone)]
 pub enum HwCommand {
@@ -17,9 +18,11 @@ pub enum HwCommand {
     ToggleChargeFull,
     AutoScreen,
     SetRefreshRate { hz: u32 },
-    SetGpuEco { eco: u8 },
+    SetGpuMode { mode: GpuMode },
+    AutoGpuMode,
+    StopGpuApps,
     SetTufBrightness { level: u8 },
-    SetTufRgb { mode: u8, rgb: [u8; 3], speed: u8 },
+    ApplyTufRgb,
     Ping(Sender<()>),
     Shutdown,
 }
@@ -31,7 +34,7 @@ pub struct HardwareWorker {
 }
 
 impl HardwareWorker {
-    pub fn spawn(acpi: Arc<dyn AcpiBackend>) -> Self {
+    pub fn spawn(acpi: Arc<dyn AcpiBackend>, nvml: Arc<dyn NvmlBackend>) -> Self {
         let (tx, rx) = mpsc::channel::<HwCommand>();
         let generation = Arc::new(AtomicU64::new(0));
         let gen_ref = Arc::clone(&generation);
@@ -70,14 +73,20 @@ impl HardwareWorker {
                                 let _ = display::set_refresh_rate(&panel, hz);
                             }
                         }
-                        HwCommand::SetGpuEco { eco } => {
-                            let _ = acpi.device_set(GPU_ECO_ROG, u32::from(eco), Some("GPUEco"));
+                        HwCommand::SetGpuMode { mode } => {
+                            let _ = gpu::set_gpu_mode(acpi.as_ref(), nvml.as_ref(), mode);
+                        }
+                        HwCommand::AutoGpuMode => {
+                            let _ = gpu::auto_gpu_mode(acpi.as_ref(), nvml.as_ref());
+                        }
+                        HwCommand::StopGpuApps => {
+                            let _ = gpu::stop_gpu_apps(nvml.as_ref());
                         }
                         HwCommand::SetTufBrightness { level } => {
-                            let _ = acpi.tuf_kb_brightness(level.min(3));
+                            let _ = keyboard::set_brightness(acpi.as_ref(), level);
                         }
-                        HwCommand::SetTufRgb { mode, rgb, speed } => {
-                            let _ = acpi.tuf_kb_rgb(mode, rgb, speed);
+                        HwCommand::ApplyTufRgb => {
+                            keyboard::apply_rgb_from_config(acpi.as_ref());
                         }
                     }
                 }
@@ -142,8 +151,9 @@ pub fn cancellable_sleep_ms(total_ms: u64, counter: &AtomicU64, my_gen: u64) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acpi::constants::PERFORMANCE_MODE;
+    use crate::acpi::constants::{PERFORMANCE_MODE, PPT_GPU_C0};
     use crate::acpi::mock::MockAcpi;
+    use crate::features::nvidia::mock::MockNvml;
 
     #[test]
     fn newer_mode_command_cancels_pending_generation() {
@@ -159,7 +169,11 @@ mod tests {
     #[test]
     fn worker_executes_latest_mode_and_skips_stale_ones() {
         let mock = Arc::new(MockAcpi::with_devs_response(PERFORMANCE_MODE, 1));
-        let worker = HardwareWorker::spawn(Arc::clone(&mock) as Arc<dyn AcpiBackend>);
+        let nvml = Arc::new(MockNvml::new_counting());
+        let worker = HardwareWorker::spawn(
+            Arc::clone(&mock) as Arc<dyn AcpiBackend>,
+            nvml as Arc<dyn NvmlBackend>,
+        );
         let _ = worker.send_mode(2);
         let _ = worker.send_mode(0);
         let _ = worker.send_mode(1);
@@ -172,10 +186,7 @@ mod tests {
             .map(|(_, data)| data.clone())
             .collect();
         assert_eq!(perf_calls.last(), Some(&1u32.to_le_bytes().to_vec()));
-        let gpu_boost_calls = recorded
-            .iter()
-            .filter(|(id, _)| *id == crate::acpi::constants::PPT_GPU_C0)
-            .count();
+        let gpu_boost_calls = recorded.iter().filter(|(id, _)| *id == PPT_GPU_C0).count();
         assert_eq!(gpu_boost_calls, 1);
     }
 }

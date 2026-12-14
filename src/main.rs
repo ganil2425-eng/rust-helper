@@ -12,7 +12,8 @@ use std::sync::Arc;
 use acpi::constants::{BATTERY_LIMIT, DEVS_CPU_FAN_CURVE, GPU_ECO_ROG, TEMP_CPU, TEMP_GPU};
 use acpi::{AcpiBackend, AtkAcpi, FanChannel};
 use config::AppConfig;
-use features::{battery, display, modes};
+use features::nvidia::{NvmlBackend, SystemNvml};
+use features::{battery, display, gpu, modes, sensors};
 use platform::win32::{self, InstanceState};
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 
@@ -67,7 +68,8 @@ fn main() {
         log::write_line("ATKACPI not connected");
     }
 
-    let _worker = worker::HardwareWorker::spawn(acpi);
+    let nvml: Arc<dyn NvmlBackend> = Arc::new(SystemNvml::new());
+    let _worker = worker::HardwareWorker::spawn(acpi, nvml);
     win32::trim_working_set();
 }
 
@@ -90,7 +92,16 @@ fn run_diag() {
     let ec_cpu = acpi.device_get(TEMP_CPU);
     let tz_cpu = display::read_thermal_zone_cpu_c();
     println!("CPU Temp: EC={ec_cpu}, ThermalZone={tz_cpu:?}");
-    println!("GPU Temp (EC): {}", acpi.device_get(TEMP_GPU));
+
+    let gpu_mode = gpu::read_gpu_mode(&acpi);
+    let pstate = gpu::read_dgpu_power_state();
+    let nvml = SystemNvml::new();
+    let ec_gpu = acpi.device_get(TEMP_GPU);
+    let gpu_tele = gpu::read_gpu_telemetry(gpu_mode, pstate, &nvml, ec_gpu);
+    println!("GPU Mode: {gpu_mode:?} | D-State: {pstate:?}");
+    println!("GPU Telemetry (D3cold-safe): {gpu_tele:?}");
+    println!("GPU Driver Error: {:?}", gpu::read_gpu_error());
+
     println!("CPU Fan: {} (x100 RPM)", acpi.get_fan(FanChannel::Cpu));
     println!("GPU Fan: {} (x100 RPM)", acpi.get_fan(FanChannel::Gpu));
     println!("GPU Eco Flag: {}", acpi.device_get(GPU_ECO_ROG));
@@ -99,6 +110,7 @@ fn run_diag() {
         acpi.device_get(BATTERY_LIMIT) >= 0
     );
     println!("Battery Status: {:?}", battery::read_battery_status(&acpi));
+    println!("RAM: {:?}", sensors::read_ram_info());
     println!(
         "CPU Boost (AC/DC): {:?} / {:?}",
         modes::get_cpu_boost(true),

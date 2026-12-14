@@ -33,7 +33,10 @@ A lightweight, pure-Rust, zero-runtime-dependency control tool for **ASUS TUF Ga
   - `src/features/modes.rs`: ACPI Performance Mode (`Silent`/`Balanced`/`Turbo`), `PowrProf` Windows Power Overlay/Plan, i5-11400H CPU Boost (`AC`/`DC`), GPU Thermal Target (`75–87°C`) & Dynamic Boost (`0–15W`), cancellable mode transitions
   - `src/features/battery.rs`: Charge limit (`60–100%`, default `80%`), temporary 100% toggle, `GetSystemPowerStatus` + ACPI discharge rate, `powercfg /batteryreport`, `"charge"` boot task mode
   - `src/features/display.rs` & `src/features/clamshell.rs`: `QueryDisplayConfig` eDP internal panel detection, `60/144Hz/Auto` refresh switching, PDH `\_TZ.THRM` CPU temperature fallback, and Clamshell lid policy
-- [ ] **Phase 4 — D3cold-Safe GPU Control (`Eco/Standard/Optimized`) & TUF ACPI RGB**
+- [x] **Phase 4 — D3cold-Safe GPU Control (`Eco/Standard/Optimized`) & TUF ACPI RGB**
+  - `src/features/nvidia.rs`: Trusted `System32\nvml.dll` dynamic FFI (`temp`, `power`, `VRAM`, `utilization`, `locked clocks`, `running PIDs`) with clean handle shutdown
+  - `src/features/gpu.rs`: `Eco`/`Standard`/`Optimized`, CfgMgr32 `DEVPKEY_Device_PowerData` `D3cold` guard (zero idle GPU wakeups!), driver error check, `Stop GPU Apps`
+  - `src/features/keyboard.rs` & `src/features/sensors.rs`: TUF ACPI RGB/Brightness/Power flags, `GetLastInputInfo` idle timeout, `GetSystemTimes` CPU%, `GlobalMemoryStatusEx` RAM%, fan RPM formatter (`58/60`)
 - [ ] **Phase 5 — Tray Icon, Direct2D Main Popup Card & Toast OSD**
 - [ ] **Phase 6 — Power/GPU Tuning Window, Extra Window & Software `Fn-Lock`**
 - [ ] **Phase 7 — Click-Through Hardware Overlay & On-Demand ETW FPS**
