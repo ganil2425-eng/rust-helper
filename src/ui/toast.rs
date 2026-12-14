@@ -34,6 +34,7 @@ struct ToastState {
     text: String,
     accent_kind: u8,
     shown_at_ms: u64,
+    fading: bool,
     visible: bool,
 }
 
@@ -62,6 +63,7 @@ impl ToastWindow {
             text: String::new(),
             accent_kind: 1,
             shown_at_ms: 0,
+            fading: false,
             visible: false,
         }));
 
@@ -114,6 +116,7 @@ impl ToastWindow {
             st.text = text.to_string();
             st.accent_kind = accent_kind;
             st.shown_at_ms = now;
+            st.fading = false;
             st.visible = true;
         }
 
@@ -259,13 +262,16 @@ unsafe extern "system" fn toast_wndproc(
         WM_TIMER if wparam.0 == IDT_TOAST_TICK => {
             let now = unsafe { GetTickCount64() };
             let state = unsafe { &*ptr };
-            let Ok(shown_at) = state.try_borrow().map(|st| st.shown_at_ms) else {
+            let Ok((shown_at, already_fading)) =
+                state.try_borrow().map(|st| (st.shown_at_ms, st.fading))
+            else {
                 return LRESULT(0);
             };
             let elapsed = now.saturating_sub(shown_at);
             if elapsed >= TOAST_HOLD_MS + TOAST_FADE_MS {
                 if let Ok(mut st) = state.try_borrow_mut() {
                     st.visible = false;
+                    st.fading = false;
                     st.canvas.drop_target();
                 }
                 unsafe {
@@ -282,10 +288,17 @@ unsafe extern "system" fn toast_wndproc(
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
             } else if elapsed > TOAST_HOLD_MS {
+                if !already_fading {
+                    if let Ok(mut st) = state.try_borrow_mut() {
+                        st.fading = true;
+                    }
+                    unsafe {
+                        let _ = SetTimer(Some(hwnd), IDT_TOAST_TICK, 16, None);
+                    }
+                }
                 let fade = 1.0 - (elapsed - TOAST_HOLD_MS) as f32 / TOAST_FADE_MS as f32;
                 let alpha = (fade.clamp(0.0, 1.0) * 235.0) as u8;
                 unsafe {
-                    let _ = SetTimer(Some(hwnd), IDT_TOAST_TICK, 16, None);
                     let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
                 }
             }
