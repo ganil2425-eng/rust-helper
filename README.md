@@ -11,7 +11,7 @@ A lightweight, pure-Rust, zero-runtime-dependency control tool for **ASUS TUF Ga
 
 - **Design Spec:** [docs/superpowers/specs/2026-12-14-rust-helper-design.md](docs/superpowers/specs/2026-12-14-rust-helper-design.md)
 - **Implementation Plan:** [docs/superpowers/plans/2026-12-14-rust-helper.md](docs/superpowers/plans/2026-12-14-rust-helper.md)
-- **Dependencies:** Strictly limited to `windows`, `serde`, and `serde_json` (plus dynamic `System32\nvml.dll` loaded only when the RTX 2050 is awake).
+- **Dependencies:** Strictly limited to `windows` and `serde_json` (plus dynamic `System32\nvml.dll` loaded only when the RTX 2050 is awake).
 - **ACPI Interface:** Uses Windows' signed `\\.\ATKACPI` driver (no custom kernel drivers; anti-cheat safe).
 
 ---
