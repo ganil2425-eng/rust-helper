@@ -78,9 +78,9 @@ impl Drop for WmiEventWatcher {
 fn run_wmi_loop(stop: &AtomicBool, tx: &Sender<i32>) {
     let _com = MtaComGuard::init();
 
-    let Ok(locator) = (unsafe {
-        CoCreateInstance::<_, IWbemLocator>(&WbemLocator, None, CLSCTX_INPROC_SERVER)
-    }) else {
+    let Ok(locator) =
+        (unsafe { CoCreateInstance::<_, IWbemLocator>(&WbemLocator, None, CLSCTX_INPROC_SERVER) })
+    else {
         log::write_line("WMI: failed to create WbemLocator");
         return;
     };
@@ -115,8 +115,7 @@ fn run_wmi_loop(stop: &AtomicBool, tx: &Sender<i32>) {
         log::write_line(&format!("WMI: CoSetProxyBlanket failed: {err}"));
     }
 
-    let flags =
-        WBEM_GENERIC_FLAG_TYPE(WBEM_FLAG_RETURN_IMMEDIATELY.0 | WBEM_FLAG_FORWARD_ONLY.0);
+    let flags = WBEM_GENERIC_FLAG_TYPE(WBEM_FLAG_RETURN_IMMEDIATELY.0 | WBEM_FLAG_FORWARD_ONLY.0);
     let Ok(enumerator) = (unsafe {
         services.ExecNotificationQuery(
             &BSTR::from("WQL"),

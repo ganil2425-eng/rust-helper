@@ -452,7 +452,10 @@ mod tests {
         let broken =
             r#"{ "charge_limit": 80, "gpu_auto": 1, BROKEN_TOKEN "performance_mode": 2, }"#;
         let recovered = AppConfig::parse_lenient_or_recover(broken).unwrap();
-        assert_eq!(recovered.get("charge_limit").and_then(Value::as_i64), Some(80));
+        assert_eq!(
+            recovered.get("charge_limit").and_then(Value::as_i64),
+            Some(80)
+        );
         assert_eq!(recovered.get("gpu_auto").and_then(Value::as_i64), Some(1));
         assert_eq!(
             recovered.get("performance_mode").and_then(Value::as_i64),

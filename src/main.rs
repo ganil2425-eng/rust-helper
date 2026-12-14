@@ -83,10 +83,7 @@ fn run_diag() {
     println!("GPU Fan: {} (x100 RPM)", acpi.get_fan(FanChannel::Gpu));
     println!("GPU Eco Flag: {}", acpi.device_get(GPU_ECO_ROG));
     println!("Battery Limit: {}", acpi.device_get(BATTERY_LIMIT));
-    println!(
-        "Battery Discharge: {:?}",
-        acpi.get_battery_discharge()
-    );
+    println!("Battery Discharge: {:?}", acpi.get_battery_discharge());
     println!(
         "Fan Curve Supported: {}",
         acpi.is_supported(DEVS_CPU_FAN_CURVE)

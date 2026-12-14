@@ -19,13 +19,16 @@ use windows::Win32::System::LibraryLoader::{
 use windows::Win32::System::Memory::SetProcessWorkingSetSizeEx;
 use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, GetCurrentProcess, OpenEventW,
-    OpenProcessToken, SETPROCESSWORKINGSETSIZEEX_FLAGS, SetEvent,
+    OpenProcessToken, SetEvent,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, w};
 
 pub struct OwnedHandle(pub HANDLE);
+
+unsafe impl Send for OwnedHandle {}
+unsafe impl Sync for OwnedHandle {}
 
 impl OwnedHandle {
     pub fn is_valid(&self) -> bool {
@@ -235,6 +238,8 @@ mod tests {
 
     #[test]
     fn admin_check_rejects_missing_dir() {
-        assert!(!is_admin_owned_dir(Path::new(r"C:\__nonexistent_rust_helper_dir__")));
+        assert!(!is_admin_owned_dir(Path::new(
+            r"C:\__nonexistent_rust_helper_dir__"
+        )));
     }
 }

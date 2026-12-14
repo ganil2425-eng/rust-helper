@@ -33,7 +33,7 @@ impl Drop for ScHandle {
 }
 
 pub fn asus_services_running() -> usize {
-    let Ok(scm) = unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) } else {
+    let Ok(scm) = (unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }) else {
         return 0;
     };
     let scm = ScHandle(scm);
@@ -45,7 +45,7 @@ pub fn asus_services_running() -> usize {
 }
 
 pub fn is_asus_optimization_running() -> bool {
-    let Ok(scm) = unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) } else {
+    let Ok(scm) = (unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }) else {
         return false;
     };
     let scm = ScHandle(scm);
@@ -53,7 +53,7 @@ pub fn is_asus_optimization_running() -> bool {
 }
 
 pub fn set_asus_services_enabled(enable: bool) -> usize {
-    let Ok(scm) = unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) } else {
+    let Ok(scm) = (unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }) else {
         log::write_line("SCM connect failed");
         return 0;
     };
@@ -63,7 +63,7 @@ pub fn set_asus_services_enabled(enable: bool) -> usize {
     for &name in ASUS_SERVICES {
         let wide = win32::to_wide_null(name);
         let access = SERVICE_QUERY_STATUS | if enable { SERVICE_START } else { SERVICE_STOP };
-        let Ok(svc) = unsafe { OpenServiceW(scm.0, PCWSTR(wide.as_ptr()), access) } else {
+        let Ok(svc) = (unsafe { OpenServiceW(scm.0, PCWSTR(wide.as_ptr()), access) }) else {
             continue;
         };
         let svc = ScHandle(svc);
@@ -86,7 +86,8 @@ pub fn set_asus_services_enabled(enable: bool) -> usize {
 
 fn is_service_running(scm: SC_HANDLE, name: &str) -> bool {
     let wide = win32::to_wide_null(name);
-    let Ok(svc) = unsafe { OpenServiceW(scm, PCWSTR(wide.as_ptr()), SERVICE_QUERY_STATUS) } else {
+    let Ok(svc) = (unsafe { OpenServiceW(scm, PCWSTR(wide.as_ptr()), SERVICE_QUERY_STATUS) })
+    else {
         return false;
     };
     let svc = ScHandle(svc);
