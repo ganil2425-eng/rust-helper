@@ -44,8 +44,10 @@ A lightweight, pure-Rust, zero-runtime-dependency control tool for **ASUS TUF Ga
   - `src/ui/main_window.rs`: `Asus Helper`-style FX506HF Main Popup Card (CPU/GPU % telemetry + toggle, Performance Mode, 3-button GPU Mode, 60/144Hz Screen, TUF Keyboard with Dark RGB picker + Aura Speed + `0–3` Brightness Slider, Battery Slider + live Charging/Discharging watts, Startup with Task Scheduler + `HKCU\Run` fallback, Overlay, Quit — no Updates), `IDC_ARROW`/`IDC_HAND` cursors, on-demand 1000ms sensor timer + working-set trim on hide
 - [x] **Phase 6 — Power/GPU Tuning Window, Extra Window & Software `Fn-Lock`**
   - [x] `src/ui/power_window.rs`: `FX506HF` 2-tab (`CPU` + `GPU`) Tuning Window (`Silent/Balanced/Turbo` profiles, `Windows Power Mode`, 7-mode `CPU Boost`, `FX506HF Tuned` summary card, RTX 2050 Thermal Target `75–87°C` & Dynamic Boost `0–15W` sliders, D3cold-safe Core Clock Lock, `Apply Best Defaults` — no Fan Curve)
-  - [x] `src/ui/extra_window.rs` & `src/input/mod.rs`: `FN+F2/F3/F4/C/V/NmEnt` keybinds, Backlight Awake/Sleep/Boot + idle timeouts, ASPM/Standby/Hibernate/Clamshell/ASUS Services Start-Stop, Software `FN-Lock` & WMI hotkeys, plus `--services-stop` / `--services-start` & GPU PPT `--diag` checks
-- [ ] **Phase 7 — Click-Through Hardware Overlay & On-Demand ETW FPS**
+  - [x] `src/ui/extra_window.rs` & `src/input/mod.rs`: `FN+F2/F3/F4/C/V/NmEnt` keybinds, Keyboard Backlight Awake/Sleep/Boot + idle timeouts, ASPM/Standby/Hibernate/Clamshell/ASUS Services Start-Stop, Software `FN-Lock` & WMI hotkeys, plus `--services-stop` / `--services-start` & GPU PPT `--diag` checks
+- [x] **Phase 7 — Click-Through Hardware Overlay & On-Demand ETW FPS**
+  - [x] `src/ui/etw_fps.rs`: On-demand `Microsoft-Windows-DxgKrnl` real-time ETW FPS counter (`QPC` rolling 1-second frame rate, zero overhead when closed, graceful fallback when non-admin)
+  - [x] `src/ui/overlay.rs`: Click-through `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE` floating Direct2D HUD (`Light` / `Default` / `Full`, 48-sample CPU/GPU sparkline, D3cold-safe GPU metrics, `Ctrl+Shift+Drag` move/cycle, `Ctrl+Shift+Wheel` scale, `Ctrl+Shift+O` hotkey)
 
 ---
 

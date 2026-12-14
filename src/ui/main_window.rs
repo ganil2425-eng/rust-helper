@@ -51,8 +51,9 @@ use crate::ui::d2d::{
     AnimationEngine, D2dShared, HwndCanvas, draw_round_rect, draw_text, fill_round_rect,
 };
 use crate::ui::extra_window::ExtraWindow;
+use crate::ui::overlay::HardwareOverlay;
 use crate::ui::power_window::{PowerWindow, WM_APP_SYNC_FROM_CHILD};
-use crate::ui::theme::{current_theme, rgba};
+use crate::ui::theme::{current_theme, rgba, with_alpha};
 use crate::ui::toast::ToastWindow;
 use crate::ui::tray::{
     MENU_BALANCED, MENU_GPU_ECO, MENU_GPU_STANDARD, MENU_OPEN, MENU_QUIT, MENU_SHOW_USAGE,
@@ -70,8 +71,29 @@ const IDT_IDLE: usize = 103;
 
 const CARD_DIP_W: f32 = 420.0;
 const CARD_DIP_H: f32 = 578.0;
+const DROP_ROW_H: f32 = 24.0;
 const BATTERY_STEPS: [i64; 6] = [60, 65, 70, 75, 80, 100];
 const KB_BRIGHT_STEPS: [i64; 4] = [0, 1, 2, 3];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KbDropdownKind {
+    Mode,
+    Speed,
+}
+
+struct KbDropdown {
+    kind: KbDropdownKind,
+    rect: RectF,
+    items: Vec<(String, bool)>,
+}
+
+const AURA_MODES_ORDERED: [AuraMode; 5] = [
+    AuraMode::Static,
+    AuraMode::Breathe,
+    AuraMode::ColorCycle,
+    AuraMode::Rainbow,
+    AuraMode::Strobe,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RectI {
@@ -96,6 +118,7 @@ struct MainState {
     toast: Option<ToastWindow>,
     power_win: Option<Rc<PowerWindow>>,
     extra_win: Option<Rc<ExtraWindow>>,
+    overlay: Option<Rc<HardwareOverlay>>,
     power_watcher: Option<PowerWatcher>,
     _wmi_watcher: Option<WmiEventWatcher>,
     idle_tracker: KeyboardIdleTracker,
@@ -107,7 +130,10 @@ struct MainState {
     visible: bool,
     last_shown_ms: u64,
     last_lost_focus_ms: u64,
+    last_tray_hover_ms: u64,
     hovered: Option<ActionId>,
+    hovered_kb_drop: Option<usize>,
+    kb_dropdown: Option<KbDropdown>,
     hover_slider: bool,
     dragging_battery: bool,
     dragging_kb: bool,
@@ -355,9 +381,12 @@ impl MainState {
         self.buttons.push(ButtonItem {
             id: ActionId::KbModeCycle,
             rect: RectF::new(kb_x, b4_y, kb_w_mode, 34.0),
-            label: self.kb_mode.name().into(),
+            label: format!("{} ▾", self.kb_mode.name()),
             subtitle: None,
-            active: false,
+            active: self
+                .kb_dropdown
+                .as_ref()
+                .is_some_and(|d| d.kind == KbDropdownKind::Mode),
             accent: theme.accent_standard,
             swatch: None,
         });
@@ -373,9 +402,12 @@ impl MainState {
         self.buttons.push(ButtonItem {
             id: ActionId::KbSpeedCycle,
             rect: RectF::new(kb_x + kb_w_mode + kb_w_color + 16.0, b4_y, kb_w_speed, 34.0),
-            label: format!("Speed: {}", AuraSpeed::from_i64(self.kb_speed).name()),
+            label: format!("{} ▾", AuraSpeed::from_i64(self.kb_speed).name()),
             subtitle: None,
-            active: false,
+            active: self
+                .kb_dropdown
+                .as_ref()
+                .is_some_and(|d| d.kind == KbDropdownKind::Speed),
             accent: theme.accent_standard,
             swatch: None,
         });
@@ -466,12 +498,13 @@ impl MainState {
             accent: theme.accent_standard,
             swatch: None,
         });
+        let overlay_active = self.overlay.as_ref().is_some_and(|o| o.is_visible());
         self.buttons.push(ButtonItem {
             id: ActionId::OpenOverlay,
             rect: RectF::new(pad + 132.0, foot_y, 70.0, 30.0),
             label: "Overlay".into(),
             subtitle: None,
-            active: false,
+            active: overlay_active,
             accent: theme.accent_custom,
             swatch: None,
         });
@@ -674,36 +707,8 @@ impl MainState {
             }
             ActionId::Screen60 => self.set_screen_hz(60),
             ActionId::Screen144 => self.set_screen_hz(self.max_hz),
-            ActionId::KbModeCycle => {
-                let next = match self.kb_mode {
-                    AuraMode::Static => AuraMode::Breathe,
-                    AuraMode::Breathe => AuraMode::ColorCycle,
-                    AuraMode::ColorCycle => AuraMode::Rainbow,
-                    AuraMode::Rainbow => AuraMode::Strobe,
-                    AuraMode::Strobe => AuraMode::Static,
-                };
-                self.kb_mode = next;
-                if let Ok(mut cfg) = AppConfig::global().lock() {
-                    cfg.set_i64("aura_mode", i64::from(next as u8));
-                    let _ = cfg.flush();
-                }
-                self.worker.send(HwCommand::ApplyTufRgb);
-                if let Some(ref t) = self.toast {
-                    t.show(next.name(), 1);
-                }
-            }
-            ActionId::KbSpeedCycle => {
-                let next = (self.kb_speed + 1) % 3;
-                self.kb_speed = next;
-                if let Ok(mut cfg) = AppConfig::global().lock() {
-                    cfg.set_i64("aura_speed", next);
-                    let _ = cfg.flush();
-                }
-                self.worker.send(HwCommand::ApplyTufRgb);
-                if let Some(ref t) = self.toast {
-                    t.show(&format!("Speed: {}", AuraSpeed::from_i64(next).name()), 1);
-                }
-            }
+            ActionId::KbModeCycle => self.toggle_kb_dropdown(KbDropdownKind::Mode),
+            ActionId::KbSpeedCycle => self.toggle_kb_dropdown(KbDropdownKind::Speed),
             ActionId::KbColorPick | ActionId::OpenExtra => {}
             ActionId::BatteryFullOnce => {
                 self.charge_full = !self.charge_full;
@@ -758,16 +763,105 @@ impl MainState {
                     );
                 }
             }
-            ActionId::OpenOverlay => {
-                if let Some(ref t) = self.toast {
-                    t.show("Hardware Overlay (Phase 7)", 3);
-                }
-            }
+            ActionId::OpenOverlay => {}
         }
         self.rebuild_layout();
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
+    }
+
+    fn cycle_kb_mode(&mut self) {
+        let next = match self.kb_mode {
+            AuraMode::Static => AuraMode::Breathe,
+            AuraMode::Breathe => AuraMode::ColorCycle,
+            AuraMode::ColorCycle => AuraMode::Rainbow,
+            AuraMode::Rainbow => AuraMode::Strobe,
+            AuraMode::Strobe => AuraMode::Static,
+        };
+        self.set_kb_mode(next);
+    }
+
+    fn set_kb_mode(&mut self, mode: AuraMode) {
+        self.kb_mode = mode;
+        if let Ok(mut cfg) = AppConfig::global().lock() {
+            cfg.set_i64("aura_mode", i64::from(mode as u8));
+            let _ = cfg.flush();
+        }
+        self.worker.send(HwCommand::ApplyTufRgb);
+        if let Some(ref t) = self.toast {
+            t.show(mode.name(), 1);
+        }
+    }
+
+    fn set_kb_speed(&mut self, speed: i64) {
+        let clamped = speed.clamp(0, 2);
+        self.kb_speed = clamped;
+        if let Ok(mut cfg) = AppConfig::global().lock() {
+            cfg.set_i64("aura_speed", clamped);
+            let _ = cfg.flush();
+        }
+        self.worker.send(HwCommand::ApplyTufRgb);
+        if let Some(ref t) = self.toast {
+            t.show(
+                &format!("Speed: {}", AuraSpeed::from_i64(clamped).name()),
+                1,
+            );
+        }
+    }
+
+    fn toggle_kb_dropdown(&mut self, kind: KbDropdownKind) {
+        if self.kb_dropdown.as_ref().is_some_and(|d| d.kind == kind) {
+            self.kb_dropdown = None;
+            return;
+        }
+        let target_action = match kind {
+            KbDropdownKind::Mode => ActionId::KbModeCycle,
+            KbDropdownKind::Speed => ActionId::KbSpeedCycle,
+        };
+        let Some(btn_rc) = self
+            .buttons
+            .iter()
+            .find(|b| b.id == target_action)
+            .map(|b| b.rect)
+        else {
+            return;
+        };
+        let items: Vec<(String, bool)> = match kind {
+            KbDropdownKind::Mode => AURA_MODES_ORDERED
+                .iter()
+                .map(|&m| (m.name().into(), self.kb_mode == m))
+                .collect(),
+            KbDropdownKind::Speed => (0..=2)
+                .map(|s| (AuraSpeed::from_i64(s).name().into(), self.kb_speed == s))
+                .collect(),
+        };
+        let drop_h = (items.len() as f32) * DROP_ROW_H + 8.0;
+        let drop_w = btn_rc.width().max(114.0);
+        let top = (btn_rc.bottom + 2.0).min(CARD_DIP_H - drop_h - 8.0);
+        let left = btn_rc.left.min(CARD_DIP_W - drop_w - 12.0);
+        self.hovered_kb_drop = None;
+        self.kb_dropdown = Some(KbDropdown {
+            kind,
+            rect: RectF::new(left, top, drop_w, drop_h),
+            items,
+        });
+    }
+
+    fn apply_kb_dropdown_choice(&mut self, kind: KbDropdownKind, idx: usize) {
+        match kind {
+            KbDropdownKind::Mode => {
+                if let Some(&m) = AURA_MODES_ORDERED.get(idx) {
+                    self.set_kb_mode(m);
+                }
+            }
+            KbDropdownKind::Speed => {
+                self.set_kb_speed(idx as i64);
+            }
+        }
+        self.kb_dropdown = None;
+        self.hovered_kb_drop = None;
+        self.rebuild_layout();
     }
 
     fn cycle_perf_mode(&mut self, now: u64) {
@@ -910,6 +1004,7 @@ pub fn run_gui(
         toast,
         power_win: None,
         extra_win: None,
+        overlay: None,
         power_watcher: None,
         _wmi_watcher: None,
         idle_tracker: KeyboardIdleTracker::new(),
@@ -921,7 +1016,10 @@ pub fn run_gui(
         visible: false,
         last_shown_ms: 0,
         last_lost_focus_ms: 0,
+        last_tray_hover_ms: 0,
         hovered: None,
+        hovered_kb_drop: None,
+        kb_dropdown: None,
         hover_slider: false,
         dragging_battery: false,
         dragging_kb: false,
@@ -1002,13 +1100,23 @@ pub fn run_gui(
         let max_hz = st.max_hz;
         st.power_win =
             PowerWindow::create(hwnd, Rc::clone(&shared_c), &st.worker, max_hz).map(Rc::new);
-        st.extra_win = ExtraWindow::create(hwnd, shared_c, &st.worker).map(Rc::new);
+        st.extra_win = ExtraWindow::create(hwnd, Rc::clone(&shared_c), &st.worker).map(Rc::new);
+        st.overlay = HardwareOverlay::create(shared_c, Arc::clone(&st.acpi), Arc::clone(&st.nvml))
+            .map(Rc::new);
         st._wmi_watcher = Some(WmiEventWatcher::spawn_to_hwnd(hwnd, WM_APP_WMI_EVENT));
         st.sync_idle_timer();
     }
     input::sync_hotkeys(hwnd);
     if !start_minimized {
         show_popup(&state);
+    }
+    if AppConfig::global()
+        .lock()
+        .map(|c| c.get_bool("overlay_enabled"))
+        .unwrap_or(false)
+        && let Some(ov) = state.borrow().overlay.clone()
+    {
+        ov.show();
     }
 
     // Apply initial startup hardware policies cleanly without blocking UI startup
@@ -1117,6 +1225,8 @@ fn hide_popup(state: &RefCell<MainState>) {
         st.dragging_kb = false;
         st.hover_slider = false;
         st.hovered = None;
+        st.kb_dropdown = None;
+        st.hovered_kb_drop = None;
         st.canvas.drop_target();
         (st.hwnd, pw, ew)
     };
@@ -1166,6 +1276,36 @@ fn toggle_extra_window(state: &RefCell<MainState>) {
     }
 }
 
+fn toggle_overlay(state: &RefCell<MainState>) {
+    let ov = state.borrow().overlay.clone();
+    let Some(ov) = ov else {
+        return;
+    };
+    let active = ov.toggle();
+    if let Ok(mut cfg) = AppConfig::global().lock() {
+        cfg.set_i64("overlay_enabled", i64::from(active));
+        let _ = cfg.flush();
+    }
+    let mut st = state.borrow_mut();
+    st.rebuild_layout();
+    if let Some(ref t) = st.toast {
+        t.show(
+            if active {
+                "Overlay On (Ctrl+Shift+Drag)"
+            } else {
+                "Overlay Off"
+            },
+            if active { 0 } else { 1 },
+        );
+    }
+    if st.visible {
+        let hwnd = st.hwnd;
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
 fn handle_input_outcome(state: &RefCell<MainState>, outcome: InputOutcome) {
     match outcome {
         InputOutcome::None => {}
@@ -1177,11 +1317,14 @@ fn handle_input_outcome(state: &RefCell<MainState>, outcome: InputOutcome) {
                 show_popup(state);
             }
         }
+        InputOutcome::ToggleOverlay => {
+            toggle_overlay(state);
+        }
         _ => {
             let now = unsafe { GetTickCount64() };
             let mut st = state.borrow_mut();
             match outcome {
-                InputOutcome::None | InputOutcome::ToggleApp => {}
+                InputOutcome::None | InputOutcome::ToggleApp | InputOutcome::ToggleOverlay => {}
                 InputOutcome::CyclePerfMode => st.cycle_perf_mode(now),
                 InputOutcome::SilentMode => st.set_perf_mode(2, now),
                 InputOutcome::ToggleGpuEco => {
@@ -1196,12 +1339,7 @@ fn handle_input_outcome(state: &RefCell<MainState>, outcome: InputOutcome) {
                     let hz = if st.screen_hz <= 60 { st.max_hz } else { 60 };
                     st.set_screen_hz(hz);
                 }
-                InputOutcome::ToggleOverlay => {
-                    if let Some(ref t) = st.toast {
-                        t.show("Hardware Overlay (Phase 7)", 3);
-                    }
-                }
-                InputOutcome::CycleKbMode => st.execute_action(ActionId::KbModeCycle),
+                InputOutcome::CycleKbMode => st.cycle_kb_mode(),
                 InputOutcome::KbBrightnessStep(delta) => st.step_kb_brightness(delta, now),
                 InputOutcome::Toast(msg) => {
                     if let Some(ref t) = st.toast {
@@ -1294,6 +1432,7 @@ fn paint_main_window(hwnd: HWND, state: &RefCell<MainState>) {
     let theme = current_theme();
     let shared = Rc::clone(&st.shared);
     let hovered = st.hovered;
+    let hovered_drop = st.hovered_kb_drop;
     let bat_val = st.anim.value("bat_slider", st.battery_slider.value as f32);
     let kb_val = st.anim.value("kb_slider", st.kb_slider.value as f32);
 
@@ -1304,6 +1443,7 @@ fn paint_main_window(hwnd: HWND, state: &RefCell<MainState>) {
         ref buttons,
         ref kb_slider,
         ref battery_slider,
+        ref kb_dropdown,
         ..
     } = *st;
 
@@ -1375,6 +1515,54 @@ fn paint_main_window(hwnd: HWND, state: &RefCell<MainState>) {
             concat!("v", env!("CARGO_PKG_VERSION")),
             theme.fore_muted,
         );
+
+        if let Some(drop) = kb_dropdown {
+            fill_round_rect(rt, brush, drop.rect.d2d(), 6.0, rgba(20, 24, 33, 0.99));
+            draw_round_rect(rt, brush, drop.rect.d2d(), 6.0, 1.5, theme.accent_standard);
+            for (idx, (label, selected)) in drop.items.iter().enumerate() {
+                let row_rc = RectF::new(
+                    drop.rect.left + 4.0,
+                    drop.rect.top + 4.0 + (idx as f32) * DROP_ROW_H,
+                    drop.rect.width() - 8.0,
+                    DROP_ROW_H - 1.0,
+                );
+                if hovered_drop == Some(idx) {
+                    fill_round_rect(
+                        rt,
+                        brush,
+                        row_rc.d2d(),
+                        4.0,
+                        with_alpha(theme.accent_standard, 0.30),
+                    );
+                } else if *selected {
+                    fill_round_rect(
+                        rt,
+                        brush,
+                        row_rc.d2d(),
+                        4.0,
+                        with_alpha(theme.accent_standard, 0.16),
+                    );
+                }
+                draw_text(
+                    rt,
+                    brush,
+                    &shared.text.small,
+                    RectF::new(
+                        row_rc.left + 8.0,
+                        row_rc.top + 3.0,
+                        row_rc.width() - 12.0,
+                        18.0,
+                    )
+                    .d2d(),
+                    label,
+                    if *selected {
+                        theme.accent_standard
+                    } else {
+                        theme.fore_main
+                    },
+                );
+            }
+        }
 
         if unsafe { rt.EndDraw(None, None) }.is_err() {
             canvas.drop_target();
@@ -1500,6 +1688,44 @@ unsafe extern "system" fn main_wndproc(
                 return LRESULT(0);
             }
 
+            if let Some(ref drop) = st.kb_dropdown {
+                let hit_idx = if drop.rect.contains(dx, dy) {
+                    let idx = ((dy - drop.rect.top - 4.0) / DROP_ROW_H).floor() as isize;
+                    if idx >= 0 && (idx as usize) < drop.items.len() {
+                        Some(idx as usize)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let mut redraw = st.hovered_kb_drop != hit_idx;
+                st.hovered_kb_drop = hit_idx;
+                if st.hovered.is_some() {
+                    st.hovered = None;
+                    redraw = true;
+                }
+                if redraw {
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                let _ = unsafe {
+                    SetCursor(
+                        LoadCursorW(
+                            None,
+                            if hit_idx.is_some() {
+                                IDC_HAND
+                            } else {
+                                IDC_ARROW
+                            },
+                        )
+                        .ok(),
+                    )
+                };
+                return LRESULT(0);
+            }
+
             let over_slider =
                 st.battery_slider.rect.contains(dx, dy) || st.kb_slider.rect.contains(dx, dy);
             st.hover_slider = over_slider;
@@ -1545,6 +1771,31 @@ unsafe extern "system" fn main_wndproc(
         }
         WM_LBUTTONDOWN => {
             let (dx, dy) = mouse_dip(&state.borrow(), lparam);
+            {
+                let mut st = state.borrow_mut();
+                if let Some((kind, drop_rc, item_count)) = st
+                    .kb_dropdown
+                    .as_ref()
+                    .map(|d| (d.kind, d.rect, d.items.len()))
+                {
+                    if drop_rc.contains(dx, dy) {
+                        let idx = ((dy - drop_rc.top - 4.0) / DROP_ROW_H).floor() as isize;
+                        if idx >= 0 && (idx as usize) < item_count {
+                            st.apply_kb_dropdown_choice(kind, idx as usize);
+                        }
+                        unsafe {
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                        return LRESULT(0);
+                    }
+                    st.kb_dropdown = None;
+                    st.hovered_kb_drop = None;
+                    st.rebuild_layout();
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+            }
             let hit_kb = state.borrow().kb_slider.rect.contains(dx, dy);
             if hit_kb {
                 let mut st = state.borrow_mut();
@@ -1599,6 +1850,8 @@ unsafe extern "system" fn main_wndproc(
                     toggle_power_window(state);
                 } else if action == ActionId::OpenExtra {
                     toggle_extra_window(state);
+                } else if action == ActionId::OpenOverlay {
+                    toggle_overlay(state);
                 } else {
                     state.borrow_mut().execute_action(action);
                 }
@@ -1754,7 +2007,17 @@ unsafe extern "system" fn main_wndproc(
         }
         WM_APP_TRAY => {
             let mouse_msg = (lparam.0 & 0xFFFF) as u32;
-            if mouse_msg == WM_LBUTTONUP || mouse_msg == WM_LBUTTONDBLCLK {
+            if mouse_msg == WM_MOUSEMOVE {
+                let now = unsafe { GetTickCount64() };
+                let should_refresh = state
+                    .try_borrow()
+                    .map(|st| now.saturating_sub(st.last_tray_hover_ms) >= 900)
+                    .unwrap_or(false);
+                if should_refresh && let Ok(mut st) = state.try_borrow_mut() {
+                    st.last_tray_hover_ms = now;
+                    st.refresh_sensors();
+                }
+            } else if mouse_msg == WM_LBUTTONUP || mouse_msg == WM_LBUTTONDBLCLK {
                 let now = unsafe { GetTickCount64() };
                 let (currently_visible, just_deactivated) = {
                     let st = state.borrow();

@@ -379,7 +379,7 @@ impl ExtraState {
         let half_w = (full_w - 10.0) * 0.5;
         self.cards.push((
             RectF::new(pad, mid_y, half_w, mid_h),
-            "Laptop Backlight".into(),
+            "Keyboard Backlight".into(),
         ));
 
         let lx = pad + 10.0;
@@ -423,7 +423,7 @@ impl ExtraState {
 
         self.labels.push((
             RectF::new(lx, mid_y + 162.0, lw, 14.0),
-            "Backlight Timeout (Battery / AC)".into(),
+            "KB Idle Timeout (Battery / AC)".into(),
             true,
         ));
         let half_btn = (lw - 6.0) * 0.5;
@@ -999,16 +999,16 @@ fn paint_extra(hwnd: HWND, state: &RefCell<ExtraState>) {
                 let fmt = if btn.id == ExtraAction::Close {
                     &shared.text.section
                 } else {
-                    &shared.text.small
+                    &shared.text.body_center
                 };
                 draw_text(
                     rt,
                     brush,
                     fmt,
                     RectF::new(
-                        btn.rect.left + 8.0,
-                        btn.rect.top + (btn.rect.height() - 16.0) * 0.5,
-                        btn.rect.width() - 16.0,
+                        btn.rect.left + 4.0,
+                        btn.rect.top + (btn.rect.height() - 18.0) * 0.5,
+                        btn.rect.width() - 8.0,
                         18.0,
                     )
                     .d2d(),
