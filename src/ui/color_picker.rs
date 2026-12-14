@@ -38,6 +38,7 @@ use crate::ui::widgets::RectF;
 
 const PICKER_W: f32 = 356.0;
 const PICKER_H: f32 = 356.0;
+const WM_CAPTURECHANGED_MSG: u32 = 0x0215;
 
 const SV_RECT: RectF = RectF::new(14.0, 44.0, 196.0, 176.0);
 const HUE_RECT: RectF = RectF::new(220.0, 44.0, 24.0, 176.0);
@@ -747,6 +748,12 @@ unsafe extern "system" fn picker_wndproc(
                 unsafe {
                     let _ = ReleaseCapture();
                 }
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED_MSG => {
+            if let Ok(mut st) = state.try_borrow_mut() {
+                st.drag = DragMode::None;
             }
             LRESULT(0)
         }

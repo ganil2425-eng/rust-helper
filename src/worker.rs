@@ -16,6 +16,7 @@ use crate::features::{battery, display, keyboard, modes};
 pub enum HwCommand {
     ApplyMode { mode: i32, generation: u64 },
     ApplyPowerLimits { mode: i32 },
+    ApplyWindowsPower { mode: i32, boost: u32 },
     ApplyGpuClocks { max_mhz: u32 },
     SetBatteryLimit { limit: i64 },
     ToggleChargeFull,
@@ -66,7 +67,9 @@ impl HardwareWorker {
                                 .lock()
                                 .map(|c| c.get_i64(&format!("gpu_clock_limit_{mode}"), 0) as u32)
                                 .unwrap_or(0);
-                            if gpu::read_dgpu_power_state() == DgpuPowerState::ActiveD0 {
+                            if gpu::read_gpu_mode(acpi.as_ref()) == GpuMode::Standard
+                                && gpu::read_dgpu_power_state() == DgpuPowerState::ActiveD0
+                            {
                                 if max_mhz > 0 {
                                     let _ = nvml.set_locked_clocks(210, max_mhz);
                                 } else {
@@ -77,8 +80,14 @@ impl HardwareWorker {
                         HwCommand::ApplyPowerLimits { mode } => {
                             modes::apply_power_limits(acpi.as_ref(), mode);
                         }
+                        HwCommand::ApplyWindowsPower { mode, boost } => {
+                            modes::set_power_overlay(mode);
+                            modes::set_cpu_boost(boost);
+                        }
                         HwCommand::ApplyGpuClocks { max_mhz } => {
-                            if gpu::read_dgpu_power_state() == DgpuPowerState::ActiveD0 {
+                            if gpu::read_gpu_mode(acpi.as_ref()) == GpuMode::Standard
+                                && gpu::read_dgpu_power_state() == DgpuPowerState::ActiveD0
+                            {
                                 if max_mhz > 0 {
                                     let _ = nvml.set_locked_clocks(210, max_mhz);
                                 } else {
@@ -128,6 +137,10 @@ impl HardwareWorker {
             generation,
             handle: Some(handle),
         }
+    }
+
+    pub fn generation_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.generation)
     }
 
     pub fn next_generation(&self) -> u64 {

@@ -16,17 +16,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA,
+    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
     GetWindowLongPtrW, HTCAPTION, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW, MB_ICONWARNING,
     MB_OK, MWMO_INPUTAVAILABLE, MessageBoxW, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
-    PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE, SW_SHOW,
-    SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetCursor,
+    PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE,
+    SW_SHOW, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCLBUTTONDOWN, WM_PAINT, WM_POWERBROADCAST,
-    WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    SystemParametersInfoW, TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCLBUTTONDOWN, WM_PAINT,
+    WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
 
@@ -64,8 +64,11 @@ use crate::ui::widgets::{ActionId, ButtonItem, RectF, SliderItem, draw_button, d
 use crate::worker::{HardwareWorker, HwCommand};
 
 pub const WM_APP_WMI_EVENT: u32 = WM_APP + 10;
+const WM_APP_QUIT: u32 = WM_APP + 11;
 
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+const WM_ENDSESSION_MSG: u32 = 0x0016;
+const WM_CAPTURECHANGED_MSG: u32 = 0x0215;
 const IDT_SENSOR: usize = 101;
 const IDT_ANIM: usize = 102;
 const IDT_IDLE: usize = 103;
@@ -690,7 +693,9 @@ impl MainState {
         let now = unsafe { GetTickCount64() };
         match action {
             ActionId::CloseWindow => {}
-            ActionId::QuitApp => unsafe { PostQuitMessage(0) },
+            ActionId::QuitApp => unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_APP_QUIT, WPARAM(0), LPARAM(0));
+            },
             ActionId::PerfSilent => self.set_perf_mode(2, now),
             ActionId::PerfBalanced => self.set_perf_mode(0, now),
             ActionId::PerfTurbo => self.set_perf_mode(1, now),
@@ -1150,6 +1155,7 @@ pub fn run_gui(
     // Apply initial startup hardware policies cleanly without blocking UI startup
     {
         let st = state.borrow();
+        let _ = st.worker.send_mode(st.perf_mode);
         st.worker.send(HwCommand::SetBatteryLimit {
             limit: st.charge_limit,
         });
@@ -1162,6 +1168,9 @@ pub fn run_gui(
         st.worker.send(HwCommand::ApplyTufRgb);
         st.worker.send(HwCommand::ApplyTufPowerFlags);
         clamshell::update_lid_action_if_enabled();
+    }
+    if start_minimized {
+        win32::trim_working_set();
     }
 
     let mut msg = Default::default();
@@ -1299,6 +1308,9 @@ fn toggle_power_window(state: &RefCell<MainState>) {
     }
     let mut st = state.borrow_mut();
     st.rebuild_layout();
+    if let Some(ref ocfg) = st.overlay_cfg_win {
+        ocfg.sync_and_redraw();
+    }
     if st.visible {
         unsafe {
             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1327,6 +1339,9 @@ fn toggle_extra_window(state: &RefCell<MainState>) {
     }
     let mut st = state.borrow_mut();
     st.rebuild_layout();
+    if let Some(ref ocfg) = st.overlay_cfg_win {
+        ocfg.sync_and_redraw();
+    }
     if st.visible {
         unsafe {
             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1355,6 +1370,9 @@ fn toggle_overlay_config(state: &RefCell<MainState>) {
     }
     let mut st = state.borrow_mut();
     st.rebuild_layout();
+    if let Some(ref ocfg) = st.overlay_cfg_win {
+        ocfg.sync_and_redraw();
+    }
     if st.visible {
         unsafe {
             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1374,6 +1392,9 @@ fn toggle_overlay(state: &RefCell<MainState>) {
     }
     let mut st = state.borrow_mut();
     st.rebuild_layout();
+    if let Some(ref ocfg) = st.overlay_cfg_win {
+        ocfg.sync_and_redraw();
+    }
     if let Some(ref t) = st.toast {
         t.show(
             if active {
@@ -1603,7 +1624,13 @@ fn paint_main_window(hwnd: HWND, state: &RefCell<MainState>) {
         );
 
         if let Some(drop) = kb_dropdown {
-            fill_round_rect(rt, brush, drop.rect.d2d(), 6.0, rgba(20, 24, 33, 0.99));
+            fill_round_rect(
+                rt,
+                brush,
+                drop.rect.d2d(),
+                6.0,
+                with_alpha(theme.card_back, 0.99),
+            );
             draw_round_rect(rt, brush, drop.rect.d2d(), 6.0, 1.5, theme.accent_standard);
             for (idx, (label, selected)) in drop.items.iter().enumerate() {
                 let row_rc = RectF::new(
@@ -2078,12 +2105,18 @@ unsafe extern "system" fn main_wndproc(
                         st.rebuild_layout();
                     }
                     PowerEvent::Resumed => {
+                        let mode = st.perf_mode;
                         let limit = st.charge_limit;
+                        let kb_lvl = st.kb_brightness;
+                        let _ = st.worker.send_mode(mode);
                         st.worker.send(HwCommand::SetBatteryLimit { limit });
                         if st.screen_auto {
                             st.worker.send(HwCommand::AutoScreen);
                         }
+                        st.worker
+                            .send(HwCommand::SetTufBrightness { level: kb_lvl });
                         st.worker.send(HwCommand::ApplyTufRgb);
+                        st.worker.send(HwCommand::ApplyTufPowerFlags);
                     }
                     PowerEvent::LidStateChanged { .. } => {
                         clamshell::update_lid_action_if_enabled();
@@ -2162,7 +2195,9 @@ unsafe extern "system" fn main_wndproc(
                         );
                     }
                 }
-                MENU_QUIT => unsafe { PostQuitMessage(0) },
+                MENU_QUIT => unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_APP_QUIT, WPARAM(0), LPARAM(0));
+                },
                 _ => {}
             }
             st.rebuild_layout();
@@ -2198,24 +2233,85 @@ unsafe extern "system" fn main_wndproc(
             let mut st = state.borrow_mut();
             st.sync_from_hardware_and_config();
             st.sync_idle_timer();
-            if wparam.0 == 0
-                && let Some(ref t) = st.toast
-            {
-                t.show("FX506HF Defaults Applied", 0);
+            if wparam.0 == 0 {
+                st.worker.send(HwCommand::SetBatteryLimit {
+                    limit: st.charge_limit,
+                });
+                if st.screen_auto {
+                    st.worker.send(HwCommand::AutoScreen);
+                }
+                if st.gpu_auto {
+                    st.worker.send(HwCommand::AutoGpuMode);
+                }
+                if let Some(ref t) = st.toast {
+                    t.show("FX506HF Defaults Applied", 0);
+                }
             }
+            if st.visible {
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_ENDSESSION_MSG => {
+            if wparam.0 != 0
+                && AppConfig::global()
+                    .lock()
+                    .map(|c| c.get_bool("gpu_enable_shutdown"))
+                    .unwrap_or(false)
+            {
+                let (acpi, nvml) = {
+                    let st = state.borrow();
+                    (Arc::clone(&st.acpi), Arc::clone(&st.nvml))
+                };
+                if gpu::read_gpu_mode(acpi.as_ref()) == GpuMode::Eco {
+                    let _ = gpu::set_gpu_mode(acpi.as_ref(), nvml.as_ref(), GpuMode::Standard);
+                    log::write_line("Re-enabled dGPU before Windows shutdown");
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            hide_popup(state);
+            LRESULT(0)
+        }
+        WM_APP_QUIT => {
             unsafe {
-                let _ = InvalidateRect(Some(hwnd), None, false);
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED_MSG => {
+            if let Ok(mut st) = state.try_borrow_mut() {
+                if st.dragging_battery {
+                    let limit = st.charge_limit;
+                    st.worker.send(HwCommand::SetBatteryLimit { limit });
+                }
+                st.dragging_battery = false;
+                st.dragging_kb = false;
             }
             LRESULT(0)
         }
         WM_DESTROY => {
             input::unregister_all_hotkeys(hwnd);
+            if let Ok(mut st) = state.try_borrow_mut() {
+                if let Some(ov) = st.overlay.take() {
+                    ov.hide();
+                }
+                st.power_win = None;
+                st.extra_win = None;
+                st.overlay_cfg_win = None;
+                st.toast = None;
+                st.tray = None;
+            }
             unsafe {
                 let _ = KillTimer(Some(hwnd), IDT_SENSOR);
                 let _ = KillTimer(Some(hwnd), IDT_ANIM);
                 let _ = KillTimer(Some(hwnd), IDT_IDLE);
                 drop(Rc::from_raw(ptr));
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                PostQuitMessage(0);
             }
             LRESULT(0)
         }

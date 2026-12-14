@@ -12,29 +12,32 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetWindowLongPtrW, GetWindowRect, HTCAPTION, IDC_ARROW, IDC_HAND, LoadCursorW, PostMessageW,
-    RegisterClassExW, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SWP_NOZORDER,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetCursor, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_CLOSE, WM_DESTROY,
-    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCCREATE, WM_NCLBUTTONDOWN, WM_PAINT,
-    WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetWindowLongPtrW, GetWindowRect, HTCAPTION, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW,
+    PostMessageW, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SWP_NOZORDER,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_APP, WM_CLOSE,
+    WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCCREATE, WM_NCLBUTTONDOWN,
+    WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows::core::w;
 
 use crate::config::AppConfig;
-use crate::features::{clamshell, keyboard::AuraSpeed, modes};
+use crate::features::{battery, clamshell, keyboard::AuraSpeed, modes};
 use crate::input::{KEYBIND_SLOTS, KeyAction};
 use crate::log;
 use crate::platform::{services, win32};
 use crate::ui::d2d::{D2dShared, HwndCanvas, draw_round_rect, draw_text, fill_round_rect};
 use crate::ui::power_window::WM_APP_SYNC_FROM_CHILD;
-use crate::ui::theme::{current_theme, rgba, with_alpha};
+use crate::ui::theme::{current_theme, with_alpha};
 use crate::ui::widgets::RectF;
 use crate::worker::{HardwareWorker, HwCommand};
 
 const EXTRA_W: f32 = 468.0;
-const EXTRA_H: f32 = 540.0;
+const EXTRA_H: f32 = 548.0;
 const DROP_ROW_H: f32 = 22.0;
+const IDT_SVC_REFRESH: usize = 401;
+const WM_APP_SVC_DONE: u32 = WM_APP + 21;
 
 const KB_BAT_TIMEOUTS: [i64; 5] = [0, 15, 30, 60, 120];
 const KB_AC_TIMEOUTS: [i64; 4] = [0, 30, 60, 180];
@@ -61,6 +64,7 @@ enum ExtraAction {
     StepHibernate,
     ToggleServices,
     StopGpuAppsNow,
+    BatteryReport,
     ClearLog,
     OpenLog,
 }
@@ -569,6 +573,15 @@ impl ExtraState {
         });
 
         self.buttons.push(ExtraBtn {
+            id: ExtraAction::BatteryReport,
+            rect: RectF::new(pad + full_w - 116.0, bot_y + 10.0, 106.0, 24.0),
+            label: "Battery Report".into(),
+            active: false,
+            checkbox: false,
+            dropdown: false,
+            accent: theme.accent_eco,
+        });
+        self.buttons.push(ExtraBtn {
             id: ExtraAction::StopGpuAppsNow,
             rect: RectF::new(pad + 174.0, bot_y + 45.0, 96.0, 26.0),
             label: "Stop GPU Apps".into(),
@@ -742,7 +755,7 @@ impl ExtraState {
             ExtraAction::StepClamshell => {
                 self.clamshell = !self.clamshell;
                 save_i64("clamshell", i64::from(self.clamshell));
-                clamshell::update_lid_action_if_enabled();
+                clamshell::apply_clamshell_setting(self.clamshell);
             }
             ExtraAction::StepHibernate => {
                 self.hibernate_mins = next_u32_in_cycle(&HIBERNATE_STEPS, self.hibernate_mins);
@@ -752,33 +765,48 @@ impl ExtraState {
             ExtraAction::ToggleServices => {
                 let enable = self.asus_services == 0;
                 if win32::is_elevated() {
-                    let _ = services::set_asus_services_enabled(enable);
+                    let target = self.hwnd.0 as usize;
+                    std::thread::spawn(move || {
+                        let _ = services::set_asus_services_enabled(enable);
+                        let h = HWND(target as *mut core::ffi::c_void);
+                        unsafe {
+                            let _ = PostMessageW(Some(h), WM_APP_SVC_DONE, WPARAM(0), LPARAM(0));
+                        }
+                    });
                 } else {
                     let arg = if enable {
                         "--services-start"
                     } else {
                         "--services-stop"
                     };
-                    let _ = win32::run_elevated_self(arg);
-                    std::thread::sleep(std::time::Duration::from_millis(450));
+                    if win32::run_elevated_self(arg) {
+                        unsafe {
+                            let _ = SetTimer(Some(self.hwnd), IDT_SVC_REFRESH, 1500, None);
+                        }
+                    }
                 }
-                self.asus_services = services::asus_services_running();
             }
             ExtraAction::StopGpuAppsNow => {
                 let _ = self.worker_tx.send(HwCommand::StopGpuApps);
+            }
+            ExtraAction::BatteryReport => {
+                std::thread::spawn(battery::open_battery_report);
             }
             ExtraAction::ClearLog => {
                 log::clear();
             }
             ExtraAction::OpenLog => {
                 let path = log::current_log_path();
-                if !path.exists()
-                    && let Some(parent) = path.parent()
+                if let Some(parent) = path.parent()
+                    && !win32::is_reparse_point(parent)
+                    && !win32::is_reparse_point(&path)
                 {
-                    let _ = std::fs::create_dir_all(parent);
-                    let _ = std::fs::write(&path, log::snapshot().join("\n"));
+                    if !path.exists() {
+                        let _ = std::fs::create_dir_all(parent);
+                        let _ = std::fs::write(&path, log::snapshot().join("\n"));
+                    }
+                    win32::shell_open_url(&path.to_string_lossy());
                 }
-                win32::shell_open_url(&path.to_string_lossy());
             }
         }
         self.open_drop = None;
@@ -905,7 +933,7 @@ fn paint_extra(hwnd: HWND, state: &RefCell<ExtraState>) {
             let is_hov = hovered == Some(btn.id);
             if btn.checkbox {
                 let bg = if is_hov {
-                    rgba(34, 42, 56, 1.0)
+                    with_alpha(btn.accent, 0.14)
                 } else {
                     with_alpha(theme.button_main, 0.0)
                 };
@@ -947,7 +975,7 @@ fn paint_extra(hwnd: HWND, state: &RefCell<ExtraState>) {
             let fill = if btn.active {
                 with_alpha(btn.accent, if is_hov { 0.34 } else { 0.24 })
             } else if is_hov {
-                rgba(42, 50, 64, 1.0)
+                with_alpha(btn.accent, 0.14)
             } else {
                 theme.button_main
             };
@@ -996,22 +1024,11 @@ fn paint_extra(hwnd: HWND, state: &RefCell<ExtraState>) {
                     theme.fore_muted,
                 );
             } else {
-                let fmt = if btn.id == ExtraAction::Close {
-                    &shared.text.section
-                } else {
-                    &shared.text.body_center
-                };
                 draw_text(
                     rt,
                     brush,
-                    fmt,
-                    RectF::new(
-                        btn.rect.left + 4.0,
-                        btn.rect.top + (btn.rect.height() - 18.0) * 0.5,
-                        btn.rect.width() - 8.0,
-                        18.0,
-                    )
-                    .d2d(),
+                    &shared.text.body_center,
+                    btn.rect.d2d(),
                     &btn.label,
                     theme.fore_main,
                 );
@@ -1019,7 +1036,13 @@ fn paint_extra(hwnd: HWND, state: &RefCell<ExtraState>) {
         }
 
         if let Some(drop) = open_drop {
-            fill_round_rect(rt, brush, drop.rect.d2d(), 6.0, rgba(20, 24, 33, 0.99));
+            fill_round_rect(
+                rt,
+                brush,
+                drop.rect.d2d(),
+                6.0,
+                with_alpha(theme.card_back, 0.99),
+            );
             draw_round_rect(rt, brush, drop.rect.d2d(), 6.0, 1.5, theme.accent_standard);
             for (idx, (label, selected)) in drop.items.iter().enumerate() {
                 let row_rc = RectF::new(
@@ -1121,11 +1144,42 @@ unsafe extern "system" fn extra_wndproc(
             paint_extra(hwnd, state);
             LRESULT(0)
         }
+        WM_TIMER => {
+            if wparam.0 == IDT_SVC_REFRESH {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), IDT_SVC_REFRESH);
+                }
+                {
+                    let mut st = state.borrow_mut();
+                    st.asus_services = services::asus_services_running();
+                    st.rebuild_layout();
+                }
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_SVC_DONE => {
+            {
+                let mut st = state.borrow_mut();
+                st.asus_services = services::asus_services_running();
+                st.rebuild_layout();
+            }
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
         WM_CLOSE => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), IDT_SVC_REFRESH);
+            }
             if let Ok(mut st) = state.try_borrow_mut() {
                 st.visible = false;
                 st.open_drop = None;
                 st.canvas.drop_target();
+                st.notify_parent();
             }
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
@@ -1225,6 +1279,7 @@ unsafe extern "system" fn extra_wndproc(
                     if action == ExtraAction::Close {
                         st.visible = false;
                         st.canvas.drop_target();
+                        st.notify_parent();
                         ClickResult::CloseWindow
                     } else {
                         st.handle_action(action);
@@ -1239,6 +1294,7 @@ unsafe extern "system" fn extra_wndproc(
 
             match res {
                 ClickResult::CloseWindow => unsafe {
+                    let _ = KillTimer(Some(hwnd), IDT_SVC_REFRESH);
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 },
                 ClickResult::DragHeader => unsafe {
@@ -1258,6 +1314,7 @@ unsafe extern "system" fn extra_wndproc(
         }
         WM_DESTROY => {
             unsafe {
+                let _ = KillTimer(Some(hwnd), IDT_SVC_REFRESH);
                 drop(Rc::from_raw(ptr));
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }

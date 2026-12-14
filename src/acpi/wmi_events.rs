@@ -155,7 +155,7 @@ fn run_wmi_loop(stop: &AtomicBool, on_event: &dyn Fn(i32)) {
     while !stop.load(Ordering::Relaxed) {
         let mut objs = [None];
         let mut returned = 0u32;
-        let hr = unsafe { enumerator.Next(2000, &mut objs, &raw mut returned) };
+        let hr = unsafe { enumerator.Next(500, &mut objs, &raw mut returned) };
         if hr.is_err() {
             break;
         }

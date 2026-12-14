@@ -4,17 +4,18 @@ use std::thread;
 use std::time::Duration;
 
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_DEVNODE_STATUS_FLAGS, CM_DRP_DEVICEDESC, CM_GETIDLIST_FILTER_CLASS,
-    CM_GETIDLIST_FILTER_PRESENT, CM_Get_DevNode_PropertyW, CM_Get_DevNode_Status,
-    CM_Get_Device_ID_List_SizeW, CM_Get_Device_ID_ListW, CM_LOCATE_DEVNODE_FLAGS,
-    CM_Locate_DevNodeW, CM_PROB, CR_SUCCESS, DN_HAS_PROBLEM,
+    CM_DEVNODE_STATUS_FLAGS, CM_GETIDLIST_FILTER_CLASS, CM_GETIDLIST_FILTER_PRESENT,
+    CM_Get_DevNode_PropertyW, CM_Get_DevNode_Status, CM_Get_Device_ID_List_SizeW,
+    CM_Get_Device_ID_ListW, CM_LOCATE_DEVNODE_FLAGS, CM_Locate_DevNodeW, CM_PROB, CR_SUCCESS,
+    DN_HAS_PROBLEM,
 };
 use windows::Win32::Devices::Properties::{DEVPKEY_Device_PowerData, DEVPROPTYPE};
 use windows::Win32::System::Power::{CM_POWER_DATA, PowerDeviceD0};
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+    GetCurrentProcessId, OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
 };
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, PWSTR};
 
 use crate::acpi::AcpiBackend;
 use crate::acpi::constants::GPU_ECO_ROG;
@@ -144,7 +145,6 @@ pub fn read_gpu_error() -> Option<String> {
     if (status.0 & DN_HAS_PROBLEM.0) == 0 {
         return None;
     }
-    let _ = CM_DRP_DEVICEDESC;
     Some(format!("NVIDIA GPU Error {}", problem.0))
 }
 
@@ -247,7 +247,7 @@ pub fn stop_gpu_apps(nvml: &dyn NvmlBackend) -> usize {
     let mut terminated = 0usize;
 
     for pid in nvml.running_gpu_pids() {
-        if pid <= 4 || pid == self_pid {
+        if pid <= 4 || pid == self_pid || is_protected_system_process(pid) {
             continue;
         }
         let Ok(handle) = (unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) }) else {
@@ -260,6 +260,51 @@ pub fn stop_gpu_apps(nvml: &dyn NvmlBackend) -> usize {
         }
     }
     terminated
+}
+
+fn is_protected_system_process(pid: u32) -> bool {
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return true;
+    };
+    let owned = OwnedHandle(handle);
+    let mut buf = [0u16; 260];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            owned.0,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &raw mut len,
+        )
+    };
+    if ok.is_err() || len == 0 {
+        return true;
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    let exe = full.rsplit('\\').next().unwrap_or("").to_ascii_lowercase();
+    matches!(
+        exe.as_str(),
+        "system"
+            | "smss.exe"
+            | "csrss.exe"
+            | "wininit.exe"
+            | "winlogon.exe"
+            | "services.exe"
+            | "lsass.exe"
+            | "svchost.exe"
+            | "dwm.exe"
+            | "explorer.exe"
+            | "fontdrvhost.exe"
+            | "audiodg.exe"
+            | "ctfmon.exe"
+            | "conhost.exe"
+            | "shellexperiencehost.exe"
+            | "startmenuexperiencehost.exe"
+            | "searchhost.exe"
+            | "nvcontainer.exe"
+            | "nvdisplay.container.exe"
+            | "rusthelper.exe"
+    )
 }
 
 #[cfg(test)]

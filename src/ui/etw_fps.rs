@@ -197,7 +197,7 @@ impl EtwFpsMonitor {
         self.running.store(true, Ordering::Release);
         let running = Arc::clone(&self.running);
         let trace_val = trace.Value;
-        self.thread = thread::Builder::new()
+        match thread::Builder::new()
             .name("etw-fps".into())
             .spawn(move || {
                 let handles = [PROCESSTRACE_HANDLE { Value: trace_val }];
@@ -205,9 +205,16 @@ impl EtwFpsMonitor {
                     let _ = ProcessTrace(&handles, None, None);
                 }
                 running.store(false, Ordering::Release);
-            })
-            .ok();
-        true
+            }) {
+            Ok(join) => {
+                self.thread = Some(join);
+                true
+            }
+            Err(_) => {
+                self.stop();
+                false
+            }
+        }
     }
 
     pub fn set_target_pid(&self, pid: u32) {
@@ -302,7 +309,7 @@ impl EtwFpsMonitor {
                 );
                 let _ = ControlTraceW(
                     handle,
-                    w!("RustHelperFpsSession"),
+                    PCWSTR::null(),
                     &raw mut buf.props,
                     EVENT_TRACE_CONTROL_STOP,
                 );

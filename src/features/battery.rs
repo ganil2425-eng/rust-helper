@@ -9,7 +9,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SP_DEVICE_INTERFACE_DETAIL_DATA_W, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces,
     SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
 };
-use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+use windows::Win32::Foundation::GENERIC_READ;
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
@@ -238,7 +238,7 @@ fn read_native_battery_rate_x100() -> Option<i32> {
     let handle = unsafe {
         CreateFileW(
             PCWSTR(wide.as_ptr()),
-            GENERIC_READ.0 | GENERIC_WRITE.0,
+            GENERIC_READ.0,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             None,
             OPEN_EXISTING,
@@ -314,10 +314,20 @@ pub fn is_ac_online() -> bool {
 }
 
 pub fn open_battery_report() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
         return;
     };
+    if !profile.is_dir() || win32::is_reparse_point(&profile) {
+        return;
+    }
     let report_path = profile.join("battery-report.html");
+    if win32::is_reparse_point(&report_path) {
+        log::write_line("Battery report blocked: target is a reparse point");
+        return;
+    }
     let system_dir = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
@@ -328,10 +338,11 @@ pub fn open_battery_report() {
         .args(["/batteryreport", "/output"])
         .arg(&report_path)
         .current_dir(&profile)
+        .creation_flags(CREATE_NO_WINDOW)
         .status();
 
     match status {
-        Ok(s) if s.success() && report_path.is_file() => {
+        Ok(s) if s.success() && report_path.is_file() && !win32::is_reparse_point(&report_path) => {
             win32::shell_open_url(&report_path.to_string_lossy());
         }
         Ok(s) => log::write_line(&format!("powercfg exited with {s}")),

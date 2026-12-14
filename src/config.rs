@@ -207,6 +207,7 @@ impl AppConfig {
                 self.remove(&format!("gpu_clock_limit_{m}"));
                 self.remove(&format!("gpu_power_{m}"));
                 self.set_i64(&format!("auto_apply_{m}"), 0);
+                self.set_i64(&format!("auto_apply_power_{m}"), 0);
             }
         }
 

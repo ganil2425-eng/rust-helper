@@ -1,5 +1,6 @@
 #![allow(dead_code)] // Full surface consumed across Phases 4-6
 
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 
 use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
@@ -189,6 +190,25 @@ pub fn set_power_plan(plan: GUID) {
     log::write_line(&format!("PowerPlan -> {:?} ({})", plan, rc.0));
 }
 
+type SetOverlayFn = unsafe extern "system" fn(*const GUID) -> u32;
+
+fn resolve_power_overlay_fn() -> Option<SetOverlayFn> {
+    static OVERLAY_FN: OnceLock<Option<usize>> = OnceLock::new();
+    let addr = *OVERLAY_FN.get_or_init(|| {
+        let module =
+            unsafe { LoadLibraryExW(w!("powrprof.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+                .ok()?;
+        let proc = unsafe {
+            GetProcAddress(
+                module,
+                PCSTR(c"PowerSetActiveOverlayScheme".as_ptr().cast()),
+            )
+        }?;
+        Some(proc as usize)
+    });
+    addr.map(|p| unsafe { std::mem::transmute::<usize, SetOverlayFn>(p) })
+}
+
 pub fn set_power_overlay(mode: i32) {
     let custom = AppConfig::global()
         .lock()
@@ -213,24 +233,8 @@ pub fn set_power_overlay(mode: i32) {
 
     set_power_plan(PLAN_BALANCED);
 
-    let Ok(module) =
-        (unsafe { LoadLibraryExW(w!("powrprof.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) })
-    else {
-        return;
-    };
-
-    type SetOverlayFn = unsafe extern "system" fn(GUID) -> u32;
-    let proc = unsafe {
-        GetProcAddress(
-            module,
-            PCSTR(c"PowerSetActiveOverlayScheme".as_ptr().cast()),
-        )
-    };
-    if let Some(addr) = proc {
-        let func = unsafe {
-            std::mem::transmute::<unsafe extern "system" fn() -> isize, SetOverlayFn>(addr)
-        };
-        let rc = unsafe { func(overlay) };
+    if let Some(func) = resolve_power_overlay_fn() {
+        let rc = unsafe { func(&raw const overlay) };
         log::write_line(&format!("PowerOverlay ({}) = {rc}", mode_name(mode)));
     }
 }

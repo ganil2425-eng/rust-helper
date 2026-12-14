@@ -147,6 +147,12 @@ impl KeyboardIdleTracker {
         };
 
         if configured_level == 0 || timeout_secs <= 0 {
+            if !self.active {
+                self.active = true;
+                if configured_level > 0 {
+                    let _ = acpi.tuf_kb_brightness(configured_level.min(3));
+                }
+            }
             return;
         }
 

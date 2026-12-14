@@ -17,15 +17,23 @@ static GUID_LIDACTION: GUID = GUID::from_u128(0x5ca83367_6e45_459f_a27b_476b1d01
 pub fn update_lid_action_if_enabled() {
     let enabled = AppConfig::global()
         .lock()
-        .map(|c| c.get_bool("toggle_clamshell_mode"))
+        .map(|c| c.get_bool("clamshell") || c.get_bool("toggle_clamshell_mode"))
         .unwrap_or(false);
     if !enabled {
         return;
     }
 
-    let external = display::is_external_display_connected();
-    // 0 = Do nothing when external screen connected, 1 = Sleep otherwise
-    let action = u32::from(!external);
+    apply_clamshell_setting(true);
+}
+
+pub fn apply_clamshell_setting(enabled: bool) {
+    let external = if enabled {
+        display::is_external_display_connected()
+    } else {
+        false
+    };
+    // 0 = Do nothing when Clamshell active + external display connected, 1 = Sleep otherwise
+    let action = u32::from(!(enabled && external));
     let Some(scheme) = modes::get_active_scheme() else {
         return;
     };
@@ -50,7 +58,7 @@ pub fn update_lid_action_if_enabled() {
     };
     let _ = unsafe { PowerSetActiveScheme(None, Some(&raw const scheme)) };
     log::write_line(&format!(
-        "Clamshell lid action -> {} (external={external})",
+        "Clamshell lid action -> {} (enabled={enabled}, external={external})",
         if action == 0 { "DoNothing" } else { "Sleep" }
     ));
 }

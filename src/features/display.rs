@@ -8,7 +8,7 @@ use windows::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
     QueryDisplayConfig,
 };
-use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
 use windows::Win32::Graphics::Gdi::{
     CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
     DM_DISPLAYFREQUENCY, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS,
@@ -230,37 +230,42 @@ pub fn read_thermal_zone_cpu_c() -> Option<f32> {
 
 fn query_active_display_config()
 -> Option<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
-    let mut num_paths = 0u32;
-    let mut num_modes = 0u32;
-    if unsafe {
-        GetDisplayConfigBufferSizes(
-            QDC_ONLY_ACTIVE_PATHS,
-            &raw mut num_paths,
-            &raw mut num_modes,
-        )
-    } != ERROR_SUCCESS
-    {
-        return None;
-    }
+    for _ in 0..3 {
+        let mut num_paths = 0u32;
+        let mut num_modes = 0u32;
+        if unsafe {
+            GetDisplayConfigBufferSizes(
+                QDC_ONLY_ACTIVE_PATHS,
+                &raw mut num_paths,
+                &raw mut num_modes,
+            )
+        } != ERROR_SUCCESS
+        {
+            return None;
+        }
 
-    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); num_paths as usize];
-    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); num_modes as usize];
-    if unsafe {
-        QueryDisplayConfig(
-            QDC_ONLY_ACTIVE_PATHS,
-            &raw mut num_paths,
-            paths.as_mut_ptr(),
-            &raw mut num_modes,
-            modes.as_mut_ptr(),
-            None,
-        )
-    } != ERROR_SUCCESS
-    {
-        return None;
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); num_paths as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); num_modes as usize];
+        let rc = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &raw mut num_paths,
+                paths.as_mut_ptr(),
+                &raw mut num_modes,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        if rc == ERROR_SUCCESS {
+            paths.truncate(num_paths as usize);
+            modes.truncate(num_modes as usize);
+            return Some((paths, modes));
+        }
+        if rc != ERROR_INSUFFICIENT_BUFFER {
+            return None;
+        }
     }
-    paths.truncate(num_paths as usize);
-    modes.truncate(num_modes as usize);
-    Some((paths, modes))
+    None
 }
 
 fn new_devmode() -> DEVMODEW {

@@ -1,5 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -9,7 +11,6 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -37,6 +38,7 @@ pub const WM_APP_SYNC_FROM_CHILD: u32 = WM_APP + 20;
 const POWER_W: f32 = 384.0;
 const POWER_H: f32 = 464.0;
 const DROP_ROW_H: f32 = 26.0;
+const WM_CAPTURECHANGED_MSG: u32 = 0x0215;
 
 const GPU_TEMP_STEPS: [i64; 13] = [75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87];
 const GPU_BOOST_STEPS: [i64; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
@@ -114,6 +116,7 @@ struct PowerState {
     shared: Rc<D2dShared>,
     canvas: HwndCanvas,
     worker_tx: Sender<HwCommand>,
+    worker_gen: Arc<AtomicU64>,
     visible: bool,
     tab_gpu: bool,
     profile: i32,
@@ -171,8 +174,10 @@ impl PowerState {
             .map(|c| c.get_i64("performance_mode", 0) as i32)
             .unwrap_or(0);
         if active_mode == self.profile {
-            modes::set_power_overlay(self.profile);
-            modes::set_cpu_boost(self.cpu_boost);
+            let _ = self.worker_tx.send(HwCommand::ApplyWindowsPower {
+                mode: self.profile,
+                boost: self.cpu_boost,
+            });
             let _ = self
                 .worker_tx
                 .send(HwCommand::ApplyPowerLimits { mode: self.profile });
@@ -454,9 +459,10 @@ impl PowerState {
                     let _ = cfg.flush();
                 }
                 self.load_profile(self.profile);
+                let gen_id = self.worker_gen.fetch_add(1, Ordering::SeqCst) + 1;
                 let _ = self.worker_tx.send(HwCommand::ApplyMode {
                     mode: self.profile,
-                    generation: unsafe { GetTickCount64() },
+                    generation: gen_id,
                 });
                 let _ = unsafe {
                     PostMessageW(
@@ -507,6 +513,7 @@ impl PowerWindow {
             shared,
             canvas: HwndCanvas::new(),
             worker_tx: worker.sender(),
+            worker_gen: worker.generation_handle(),
             visible: false,
             tab_gpu: false,
             profile: mode,
@@ -673,7 +680,7 @@ impl Drop for PowerWindow {
 }
 
 fn hide_power(state: &RefCell<PowerState>) {
-    let hwnd = {
+    let (hwnd, parent) = {
         let mut st = state.borrow_mut();
         if !st.visible {
             return;
@@ -684,10 +691,13 @@ fn hide_power(state: &RefCell<PowerState>) {
         st.hover_drop_idx = None;
         st.hovered = None;
         st.canvas.drop_target();
-        st.hwnd
+        (st.hwnd, st.parent_hwnd)
     };
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
+        if !parent.0.is_null() {
+            let _ = PostMessageW(Some(parent), WM_APP_SYNC_FROM_CHILD, WPARAM(1), LPARAM(0));
+        }
     }
 }
 
@@ -1161,6 +1171,18 @@ unsafe extern "system" fn power_wndproc(
                 unsafe {
                     let _ = ReleaseCapture();
                 }
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED_MSG => {
+            if let Ok(mut st) = state.try_borrow_mut()
+                && st.drag != PowerDrag::None
+            {
+                st.drag = PowerDrag::None;
+                if let Ok(mut cfg) = AppConfig::global().lock() {
+                    let _ = cfg.flush();
+                }
+                st.apply_if_active();
             }
             LRESULT(0)
         }

@@ -21,11 +21,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL, KillTimer, LWA_ALPHA,
     LoadCursorW, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOSIZE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetLayeredWindowAttributes,
-    SetTimer, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SWP_NOMOVE, SWP_NOSIZE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
+    ShowWindow, SystemParametersInfoW, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_SETCURSOR, WM_SIZE,
+    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PWSTR, w};
 
@@ -34,7 +35,9 @@ use crate::acpi::constants::{FX506HF_FAN_MAX_CPU, FX506HF_FAN_MAX_GPU};
 use crate::config::AppConfig;
 use crate::features::nvidia::NvmlBackend;
 use crate::features::sensors::{self, CpuUsageTracker, SensorSnapshot};
-use crate::ui::d2d::{D2dShared, HwndCanvas, draw_round_rect, draw_text, fill_round_rect};
+use crate::ui::d2d::{
+    D2dShared, HwndCanvas, TextStyles, draw_round_rect, draw_text, fill_round_rect,
+};
 use crate::ui::etw_fps::EtwFpsMonitor;
 use crate::ui::theme::{rgba, with_alpha};
 use crate::ui::widgets::RectF;
@@ -42,6 +45,7 @@ use crate::ui::widgets::RectF;
 const IDT_OVERLAY: usize = 301;
 const IDT_DRAG_POLL: usize = 302;
 const HISTORY_LEN: usize = 48;
+const WM_CAPTURECHANGED_MSG: u32 = 0x0215;
 
 pub const DEFAULT_CPU_COLOR: u32 = 0x003C_DCFF;
 pub const DEFAULT_GPU_COLOR: u32 = 0x0000_FF50;
@@ -148,8 +152,130 @@ impl OverlayBlocks {
     }
 }
 
-pub fn overlay_dip_size(blocks: OverlayBlocks, scale_pct: i64) -> (f32, f32) {
-    let mut base_w = 14.0f32;
+fn format_inline_segments(
+    blocks: OverlayBlocks,
+    fps: f64,
+    snap: Option<&SensorSnapshot>,
+) -> (
+    Option<String>,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+) {
+    let fps_seg = blocks.fps.then(|| {
+        if fps >= 1.0 {
+            format!("{:.0} FPS", fps.round())
+        } else {
+            "-- FPS".into()
+        }
+    });
+
+    let Some(s) = snap else {
+        return (fps_seg, "CPU --".into(), "GPU --".into(), None, None);
+    };
+
+    let mut cpu_parts = Vec::new();
+    cpu_parts.push(if blocks.labels { "i5-11400H" } else { "CPU" }.to_string());
+    if blocks.usage
+        && let Some(u) = s.cpu_usage_pct
+    {
+        cpu_parts.push(format!("{u}%"));
+    }
+    if blocks.temp
+        && let Some(t) = s.cpu_temp_c
+    {
+        cpu_parts.push(format!("{t:.0}°"));
+    }
+    if blocks.fans
+        && let Some(f) = sensors::format_fan_speed(s.cpu_fan_raw, FX506HF_FAN_MAX_CPU, true)
+    {
+        cpu_parts.push(f);
+    }
+
+    let mut gpu_parts = Vec::new();
+    gpu_parts.push(if blocks.labels { "RTX 2050" } else { "GPU" }.to_string());
+    if s.gpu.asleep {
+        gpu_parts.push("Asleep".into());
+    } else {
+        if blocks.usage
+            && let Some(u) = s.gpu.gpu_util_pct
+        {
+            gpu_parts.push(format!("{u}%"));
+        }
+        if blocks.temp
+            && let Some(t) = s.gpu.temp_c
+        {
+            gpu_parts.push(format!("{t}°"));
+        }
+        if blocks.power
+            && let Some(w) = s.gpu.power_w
+        {
+            gpu_parts.push(format!("{w:.1}W"));
+        }
+        if blocks.fans
+            && let Some(f) = sensors::format_fan_speed(s.gpu_fan_raw, FX506HF_FAN_MAX_GPU, true)
+        {
+            gpu_parts.push(f);
+        }
+    }
+
+    let ram_seg = blocks.ram.then(|| {
+        s.ram_pct
+            .map(|p| format!("RAM {p}%"))
+            .unwrap_or_else(|| "RAM --".into())
+    });
+
+    let bat_seg = blocks.battery.then(|| {
+        let p = s
+            .battery
+            .percent
+            .map(|pct| format!("Bat {pct}%"))
+            .unwrap_or_else(|| "Bat --".into());
+        match s.battery.discharge_watts_x100 {
+            Some(w) if w > 0 => format!("{p} +{:.1}W", w as f32 / 100.0),
+            Some(w) if w < 0 => format!("{p} -{:.1}W", (-w) as f32 / 100.0),
+            _ => p,
+        }
+    });
+
+    (
+        fps_seg,
+        cpu_parts.join(" "),
+        gpu_parts.join(" "),
+        ram_seg,
+        bat_seg,
+    )
+}
+
+pub fn overlay_dip_size(
+    blocks: OverlayBlocks,
+    scale_pct: i64,
+    snap: Option<&SensorSnapshot>,
+    fps: f64,
+) -> (f32, f32) {
+    let scale = (scale_pct.clamp(50, 180) as f32) / 100.0;
+    if blocks.inline {
+        let (fps_s, cpu_s, gpu_s, ram_s, bat_s) = format_inline_segments(blocks, fps, snap);
+        let mut w = 22.0f32;
+        if let Some(ref f) = fps_s {
+            w += (f.chars().count() as f32) * 7.2 + 14.0;
+        }
+        w += (cpu_s.chars().count() as f32) * 6.8 + 14.0;
+        w += (gpu_s.chars().count() as f32) * 6.8 + 14.0;
+        if blocks.chart {
+            w += 94.0;
+        }
+        if let Some(ref r) = ram_s {
+            w += (r.chars().count() as f32) * 7.0 + 14.0;
+        }
+        if let Some(ref b) = bat_s {
+            w += (b.chars().count() as f32) * 7.0 + 10.0;
+        }
+        return ((w.max(180.0) * scale).round(), (32.0 * scale).round());
+    }
+
+    let mut base_w = 24.0f32; // left 12 + right 12 padding
     if blocks.fps {
         base_w += 54.0;
     }
@@ -157,35 +283,35 @@ pub fn overlay_dip_size(blocks: OverlayBlocks, scale_pct: i64) -> (f32, f32) {
         base_w += 84.0;
     }
     if blocks.temp || blocks.fans {
-        base_w += if blocks.fans { 126.0 } else { 72.0 };
+        base_w += match (blocks.temp, blocks.fans) {
+            (true, true) => 136.0,
+            (false, true) => 106.0,
+            _ => 72.0,
+        };
     }
     if blocks.chart {
-        base_w += 118.0;
+        base_w += 120.0;
     }
     if blocks.power {
-        base_w += 56.0;
+        base_w += 58.0;
     }
     if blocks.usage {
-        base_w += 52.0;
+        base_w += 50.0;
     }
     if blocks.ram {
         base_w += 78.0;
     }
     if blocks.battery {
-        base_w += 56.0;
+        base_w += 68.0;
     }
-    if blocks.inline {
-        base_w += 24.0;
-    }
-    base_w = base_w.max(150.0);
-    let base_h = if blocks.inline { 44.0 } else { 54.0 };
-    let s = (scale_pct.clamp(50, 180) as f32) / 100.0;
-    ((base_w * s).round(), (base_h * s).round())
+    base_w = base_w.max(156.0);
+    ((base_w * scale).round(), (54.0 * scale).round())
 }
 
 struct OverlayState {
     hwnd: HWND,
     shared: Rc<D2dShared>,
+    scaled_text: Option<(i64, TextStyles)>,
     canvas: HwndCanvas,
     acpi: Arc<dyn AcpiBackend>,
     nvml: Arc<dyn NvmlBackend>,
@@ -240,6 +366,7 @@ impl HardwareOverlay {
         let state = Rc::new(RefCell::new(OverlayState {
             hwnd: HWND::default(),
             shared,
+            scaled_text: None,
             canvas: HwndCanvas::new(),
             acpi,
             nvml,
@@ -313,18 +440,36 @@ impl HardwareOverlay {
     }
 
     pub fn refresh_settings(&self) {
-        let (visible, alpha) = {
+        let (visible, alpha, px_w, px_h, auto_hidden) = {
             let mut st = self.state.borrow_mut();
             st.reload_config();
-            if st.visible {
-                st.resize_in_place();
-            }
-            (st.visible, st.alpha)
+            st.canvas.drop_target();
+            let (pw, ph) = st.compute_pixel_size();
+            (st.visible, st.alpha, pw, ph, st.auto_hidden)
         };
         unsafe {
             let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA);
             if visible {
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    px_w,
+                    px_h,
+                    SWP_NOACTIVATE | SWP_NOMOVE,
+                );
+                let _ = ShowWindow(
+                    self.hwnd,
+                    if auto_hidden {
+                        SW_HIDE
+                    } else {
+                        SW_SHOWNOACTIVATE
+                    },
+                );
+                if !auto_hidden {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
             }
         }
     }
@@ -342,6 +487,7 @@ impl HardwareOverlay {
             let pid = foreground_pid();
             st.etw_available = st.etw.start(pid);
             st.refresh_tick();
+            st.canvas.drop_target();
             let rect = st.compute_window_rect();
             (rect.0, rect.1, rect.2, rect.3, st.alpha, !st.auto_hidden)
         };
@@ -436,12 +582,19 @@ impl OverlayState {
         unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32 / 96.0
     }
 
-    fn compute_window_rect(&self) -> (i32, i32, i32, i32) {
-        let (dip_w, dip_h) = overlay_dip_size(self.blocks, self.scale_pct);
+    fn compute_pixel_size(&self) -> (i32, i32) {
+        let (dip_w, dip_h) = overlay_dip_size(
+            self.blocks,
+            self.scale_pct,
+            self.snapshot.as_ref(),
+            self.fps,
+        );
         let dpi = self.dpi_scale();
-        let px_w = (dip_w * dpi).round() as i32;
-        let px_h = (dip_h * dpi).round() as i32;
+        ((dip_w * dpi).round() as i32, (dip_h * dpi).round() as i32)
+    }
 
+    fn compute_window_rect(&self) -> (i32, i32, i32, i32) {
+        let (px_w, px_h) = self.compute_pixel_size();
         let mut work = RECT {
             left: 0,
             top: 0,
@@ -468,26 +621,6 @@ impl OverlayState {
         let x = saved_x.clamp(work.left + 4, (work.right - px_w - 4).max(work.left + 4));
         let y = saved_y.clamp(work.top + 4, (work.bottom - px_h - 4).max(work.top + 4));
         (x, y, px_w, px_h)
-    }
-
-    fn resize_in_place(&mut self) {
-        let (dip_w, dip_h) = overlay_dip_size(self.blocks, self.scale_pct);
-        let dpi = self.dpi_scale();
-        let px_w = (dip_w * dpi).round() as i32;
-        let px_h = (dip_h * dpi).round() as i32;
-        let mut rc = RECT::default();
-        unsafe {
-            let _ = GetWindowRect(self.hwnd, &raw mut rc);
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                rc.left,
-                rc.top,
-                px_w,
-                px_h,
-                SWP_NOACTIVATE,
-            );
-        }
     }
 
     fn refresh_tick(&mut self) {
@@ -637,9 +770,38 @@ fn paint_overlay(hwnd: HWND, state: &RefCell<OverlayState>) {
     let blocks = st.blocks;
     let interactive = st.interactive;
     let fps = st.fps;
-    let scale = (st.scale_pct.clamp(50, 180) as f32) / 100.0;
-    let (base_w, base_h) = overlay_dip_size(blocks, st.scale_pct);
+    let scale_pct = st.scale_pct.clamp(50, 180);
+    let scale = (scale_pct as f32) / 100.0;
+    if scale_pct == 100 {
+        st.scaled_text = None;
+    } else if st
+        .scaled_text
+        .as_ref()
+        .is_none_or(|(cached, _)| *cached != scale_pct)
+        && let Ok(styles) = shared.build_scaled_styles(scale)
+    {
+        st.scaled_text = Some((scale_pct, styles));
+    }
+    let text_styles: TextStyles = match st.scaled_text {
+        Some((_, ref s)) => TextStyles {
+            title: s.title.clone(),
+            section: s.section.clone(),
+            body: s.body.clone(),
+            body_center: s.body_center.clone(),
+            small: s.small.clone(),
+            small_right: s.small_right.clone(),
+        },
+        None => TextStyles {
+            title: shared.text.title.clone(),
+            section: shared.text.section.clone(),
+            body: shared.text.body.clone(),
+            body_center: shared.text.body_center.clone(),
+            small: shared.text.small.clone(),
+            small_right: shared.text.small_right.clone(),
+        },
+    };
     let snap = st.snapshot.clone();
+    let (base_w, base_h) = overlay_dip_size(blocks, st.scale_pct, snap.as_ref(), fps);
     let cpu_hist: Vec<f32> = st.cpu_history.iter().copied().collect();
     let gpu_hist: Vec<f32> = st.gpu_history.iter().copied().collect();
     let cpu_col = packed_to_d2d(st.cpu_color);
@@ -667,270 +829,344 @@ fn paint_overlay(hwnd: HWND, state: &RefCell<OverlayState>) {
         let box_rc = RectF::new(1.0, 1.0, base_w - 2.0, base_h - 2.0);
         draw_round_rect(rt, brush, box_rc.d2d(), 6.0 * scale, 1.2, border);
 
-        let mut x = 10.0 * scale;
-        let row1_y = if blocks.inline { 13.0 } else { 8.0 } * scale;
-        let row2_y = 28.0 * scale;
+        if blocks.inline {
+            let (fps_s, cpu_s, gpu_s, ram_s, bat_s) =
+                format_inline_segments(blocks, fps, snap.as_ref());
+            let mut x = 11.0 * scale;
+            let y = 7.0 * scale;
+            let h = 18.0 * scale;
 
-        if blocks.fps {
-            let fps_str = if fps >= 1.0 {
-                format!("{:.0}", fps.round())
-            } else {
-                "--".into()
-            };
-            let fps_col = if fps >= 30.0 { gpu_col } else { text_col };
-            draw_text(
-                rt,
-                brush,
-                &shared.text.section,
-                RectF::new(x, row1_y, 44.0 * scale, 18.0 * scale).d2d(),
-                &fps_str,
-                fps_col,
-            );
-            if !blocks.inline {
+            if let Some(f) = fps_s {
+                let w = ((f.chars().count() as f32) * 7.2 + 8.0) * scale;
+                let fps_col = if fps >= 30.0 { gpu_col } else { text_col };
                 draw_text(
                     rt,
                     brush,
-                    &shared.text.small,
+                    &text_styles.small,
+                    RectF::new(x, y, w, h).d2d(),
+                    &f,
+                    fps_col,
+                );
+                x += w + 6.0 * scale;
+            }
+
+            let cpu_w = ((cpu_s.chars().count() as f32) * 6.8 + 8.0) * scale;
+            draw_text(
+                rt,
+                brush,
+                &text_styles.small,
+                RectF::new(x, y, cpu_w, h).d2d(),
+                &cpu_s,
+                cpu_col,
+            );
+            x += cpu_w + 6.0 * scale;
+
+            let gpu_w = ((gpu_s.chars().count() as f32) * 6.8 + 8.0) * scale;
+            draw_text(
+                rt,
+                brush,
+                &text_styles.small,
+                RectF::new(x, y, gpu_w, h).d2d(),
+                &gpu_s,
+                gpu_col,
+            );
+            x += gpu_w + 6.0 * scale;
+
+            if blocks.chart {
+                let cw = 84.0 * scale;
+                let ch = 18.0 * scale;
+                let crc = RectF::new(x, y, cw, ch);
+                fill_round_rect(
+                    rt,
+                    brush,
+                    crc.d2d(),
+                    3.0,
+                    with_alpha(rgba(255, 255, 255, 1.0), 0.05),
+                );
+                draw_sparkline(rt, brush, crc, &cpu_hist, cpu_col);
+                draw_sparkline(rt, brush, crc, &gpu_hist, gpu_col);
+                x += cw + 10.0 * scale;
+            }
+
+            if let Some(r) = ram_s {
+                let rw = ((r.chars().count() as f32) * 7.0 + 8.0) * scale;
+                draw_text(
+                    rt,
+                    brush,
+                    &text_styles.small,
+                    RectF::new(x, y, rw, h).d2d(),
+                    &r,
+                    text_col,
+                );
+                x += rw + 6.0 * scale;
+            }
+
+            if let Some(b) = bat_s {
+                let bw = ((b.chars().count() as f32) * 7.0 + 8.0) * scale;
+                draw_text(
+                    rt,
+                    brush,
+                    &text_styles.small,
+                    RectF::new(x, y, bw, h).d2d(),
+                    &b,
+                    muted_col,
+                );
+            }
+        } else {
+            let mut x = 12.0 * scale;
+            let row1_y = 8.0 * scale;
+            let row2_y = 28.0 * scale;
+
+            if blocks.fps {
+                let fps_str = if fps >= 1.0 {
+                    format!("{:.0}", fps.round())
+                } else {
+                    "--".into()
+                };
+                let fps_col = if fps >= 30.0 { gpu_col } else { text_col };
+                draw_text(
+                    rt,
+                    brush,
+                    &text_styles.section,
+                    RectF::new(x, row1_y, 44.0 * scale, 18.0 * scale).d2d(),
+                    &fps_str,
+                    fps_col,
+                );
+                draw_text(
+                    rt,
+                    brush,
+                    &text_styles.small,
                     RectF::new(x, row2_y, 44.0 * scale, 16.0 * scale).d2d(),
                     "FPS",
                     muted_col,
                 );
+                x += 54.0 * scale;
             }
-            x += 54.0 * scale;
-        }
 
-        if blocks.labels {
-            draw_text(
-                rt,
-                brush,
-                &shared.text.small,
-                RectF::new(x, row1_y, 80.0 * scale, 18.0 * scale).d2d(),
-                "i5-11400H",
-                cpu_col,
-            );
-            if !blocks.inline {
+            if blocks.labels {
                 draw_text(
                     rt,
                     brush,
-                    &shared.text.small,
+                    &text_styles.small,
+                    RectF::new(x, row1_y, 80.0 * scale, 18.0 * scale).d2d(),
+                    "i5-11400H",
+                    cpu_col,
+                );
+                draw_text(
+                    rt,
+                    brush,
+                    &text_styles.small,
                     RectF::new(x, row2_y, 80.0 * scale, 18.0 * scale).d2d(),
                     "RTX 2050",
                     gpu_col,
                 );
+                x += 84.0 * scale;
             }
-            x += 84.0 * scale;
-        }
 
-        if let Some(ref s) = snap {
-            if blocks.temp || blocks.fans {
-                let col_w = if blocks.fans { 122.0 } else { 68.0 } * scale;
-                let cpu_t = if blocks.temp {
-                    s.cpu_temp_c
-                        .map(|c| format!("{:.0}°", c))
-                        .unwrap_or_else(|| "--°".into())
-                } else {
-                    String::new()
-                };
-                let cpu_f = if blocks.fans {
-                    sensors::format_fan_speed(s.cpu_fan_raw, FX506HF_FAN_MAX_CPU, true)
-                        .map(|f| format!(" {f}"))
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                let cpu_str = format!("CPU {cpu_t}{cpu_f}");
-
-                let gpu_str = if s.gpu.asleep {
-                    "GPU Asleep".into()
-                } else {
-                    let gt = if blocks.temp {
-                        s.gpu
-                            .temp_c
-                            .map(|c| format!("{c}°"))
+            if let Some(ref s) = snap {
+                if blocks.temp || blocks.fans {
+                    let col_w = match (blocks.temp, blocks.fans) {
+                        (true, true) => 128.0,
+                        (false, true) => 98.0,
+                        _ => 64.0,
+                    } * scale;
+                    let cpu_t = if blocks.temp {
+                        s.cpu_temp_c
+                            .map(|c| format!("{:.0}°", c))
                             .unwrap_or_else(|| "--°".into())
                     } else {
                         String::new()
                     };
-                    let gf = if blocks.fans {
-                        sensors::format_fan_speed(s.gpu_fan_raw, FX506HF_FAN_MAX_GPU, true)
+                    let cpu_f = if blocks.fans {
+                        sensors::format_fan_speed(s.cpu_fan_raw, FX506HF_FAN_MAX_CPU, true)
                             .map(|f| format!(" {f}"))
                             .unwrap_or_default()
                     } else {
                         String::new()
                     };
-                    format!("GPU {gt}{gf}")
-                };
+                    let cpu_str = format!("CPU {cpu_t}{cpu_f}");
 
-                draw_text(
-                    rt,
-                    brush,
-                    &shared.text.small,
-                    RectF::new(x, row1_y, col_w, 18.0 * scale).d2d(),
-                    &cpu_str,
-                    cpu_col,
-                );
-                if !blocks.inline {
+                    let gpu_str = if s.gpu.asleep {
+                        "GPU Asleep".into()
+                    } else {
+                        let gt = if blocks.temp {
+                            s.gpu
+                                .temp_c
+                                .map(|c| format!("{c}°"))
+                                .unwrap_or_else(|| "--°".into())
+                        } else {
+                            String::new()
+                        };
+                        let gf = if blocks.fans {
+                            sensors::format_fan_speed(s.gpu_fan_raw, FX506HF_FAN_MAX_GPU, true)
+                                .map(|f| format!(" {f}"))
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        format!("GPU {gt}{gf}")
+                    };
+
                     draw_text(
                         rt,
                         brush,
-                        &shared.text.small,
+                        &text_styles.small,
+                        RectF::new(x, row1_y, col_w, 18.0 * scale).d2d(),
+                        &cpu_str,
+                        cpu_col,
+                    );
+                    draw_text(
+                        rt,
+                        brush,
+                        &text_styles.small,
                         RectF::new(x, row2_y, col_w, 18.0 * scale).d2d(),
                         &gpu_str,
                         gpu_col,
                     );
+                    x += col_w + 8.0 * scale;
                 }
-                x += col_w + 4.0 * scale;
-            }
 
-            if blocks.chart {
-                let chart_w = 110.0 * scale;
-                let chart_h = if blocks.inline { 24.0 } else { 36.0 } * scale;
-                let chart_rc = RectF::new(x, 9.0 * scale, chart_w, chart_h);
-                fill_round_rect(
-                    rt,
-                    brush,
-                    chart_rc.d2d(),
-                    4.0,
-                    with_alpha(rgba(255, 255, 255, 1.0), 0.05),
-                );
-                draw_sparkline(rt, brush, chart_rc, &cpu_hist, cpu_col);
-                draw_sparkline(rt, brush, chart_rc, &gpu_hist, gpu_col);
-                x += chart_w + 8.0 * scale;
-            }
+                if blocks.chart {
+                    let chart_w = 110.0 * scale;
+                    let chart_rc = RectF::new(x, 9.0 * scale, chart_w, 36.0 * scale);
+                    fill_round_rect(
+                        rt,
+                        brush,
+                        chart_rc.d2d(),
+                        4.0,
+                        with_alpha(rgba(255, 255, 255, 1.0), 0.05),
+                    );
+                    draw_sparkline(rt, brush, chart_rc, &cpu_hist, cpu_col);
+                    draw_sparkline(rt, brush, chart_rc, &gpu_hist, gpu_col);
+                    x += chart_w + 10.0 * scale;
+                }
 
-            if blocks.power {
-                let gpu_pw = if s.gpu.asleep {
-                    "--".into()
-                } else {
-                    s.gpu
-                        .power_w
-                        .map(|w| format!("{w:.1}W"))
-                        .unwrap_or_else(|| "--".into())
-                };
-                draw_text(
-                    rt,
-                    brush,
-                    &shared.text.small_right,
-                    RectF::new(x, row1_y, 50.0 * scale, 18.0 * scale).d2d(),
-                    "dGPU",
-                    muted_col,
-                );
-                if !blocks.inline {
+                if blocks.power {
+                    let gpu_pw = if s.gpu.asleep {
+                        "--".into()
+                    } else {
+                        s.gpu
+                            .power_w
+                            .map(|w| format!("{w:.1}W"))
+                            .unwrap_or_else(|| "--".into())
+                    };
                     draw_text(
                         rt,
                         brush,
-                        &shared.text.small_right,
+                        &text_styles.small_right,
+                        RectF::new(x, row1_y, 50.0 * scale, 18.0 * scale).d2d(),
+                        "dGPU",
+                        muted_col,
+                    );
+                    draw_text(
+                        rt,
+                        brush,
+                        &text_styles.small_right,
                         RectF::new(x, row2_y, 50.0 * scale, 18.0 * scale).d2d(),
                         &gpu_pw,
                         gpu_col,
                     );
+                    x += 58.0 * scale;
                 }
-                x += 56.0 * scale;
-            }
 
-            if blocks.usage {
-                let cu = s
-                    .cpu_usage_pct
-                    .map(|p| format!("{p:>3}%"))
-                    .unwrap_or_else(|| " --%".into());
-                let gu = if s.gpu.asleep {
-                    "  0%".into()
-                } else {
-                    s.gpu
-                        .gpu_util_pct
+                if blocks.usage {
+                    let cu = s
+                        .cpu_usage_pct
                         .map(|p| format!("{p:>3}%"))
-                        .unwrap_or_else(|| " --%".into())
-                };
-                draw_text(
-                    rt,
-                    brush,
-                    &shared.text.small_right,
-                    RectF::new(x, row1_y, 44.0 * scale, 18.0 * scale).d2d(),
-                    &cu,
-                    cpu_col,
-                );
-                if !blocks.inline {
+                        .unwrap_or_else(|| " --%".into());
+                    let gu = if s.gpu.asleep {
+                        "  0%".into()
+                    } else {
+                        s.gpu
+                            .gpu_util_pct
+                            .map(|p| format!("{p:>3}%"))
+                            .unwrap_or_else(|| " --%".into())
+                    };
                     draw_text(
                         rt,
                         brush,
-                        &shared.text.small_right,
-                        RectF::new(x, row2_y, 44.0 * scale, 18.0 * scale).d2d(),
+                        &text_styles.small_right,
+                        RectF::new(x, row1_y, 42.0 * scale, 18.0 * scale).d2d(),
+                        &cu,
+                        cpu_col,
+                    );
+                    draw_text(
+                        rt,
+                        brush,
+                        &text_styles.small_right,
+                        RectF::new(x, row2_y, 42.0 * scale, 18.0 * scale).d2d(),
                         &gu,
                         gpu_col,
                     );
+                    x += 50.0 * scale;
                 }
-                x += 52.0 * scale;
-            }
 
-            if blocks.ram {
-                let ram_top = s
-                    .ram_pct
-                    .map(|p| format!("RAM {p}%"))
-                    .unwrap_or_else(|| "RAM --".into());
-                let ram_bot = s
-                    .ram_used_mb
-                    .map(|mb| format!("{:.1} GB", mb as f32 / 1024.0))
-                    .unwrap_or_default();
-                draw_text(
-                    rt,
-                    brush,
-                    &shared.text.small,
-                    RectF::new(x, row1_y, 72.0 * scale, 18.0 * scale).d2d(),
-                    &ram_top,
-                    text_col,
-                );
-                if !blocks.inline {
+                if blocks.ram {
+                    let ram_top = s
+                        .ram_pct
+                        .map(|p| format!("RAM {p}%"))
+                        .unwrap_or_else(|| "RAM --".into());
+                    let ram_bot = s
+                        .ram_used_mb
+                        .map(|mb| format!("{:.1} GB", mb as f32 / 1024.0))
+                        .unwrap_or_default();
                     draw_text(
                         rt,
                         brush,
-                        &shared.text.small,
-                        RectF::new(x, row2_y, 72.0 * scale, 18.0 * scale).d2d(),
+                        &text_styles.small,
+                        RectF::new(x, row1_y, 70.0 * scale, 18.0 * scale).d2d(),
+                        &ram_top,
+                        text_col,
+                    );
+                    draw_text(
+                        rt,
+                        brush,
+                        &text_styles.small,
+                        RectF::new(x, row2_y, 70.0 * scale, 18.0 * scale).d2d(),
                         &ram_bot,
                         muted_col,
                     );
+                    x += 78.0 * scale;
                 }
-                x += 78.0 * scale;
-            }
 
-            if blocks.battery {
-                let bat_pct = s
-                    .battery
-                    .percent
-                    .map(|p| format!("Bat {p}%"))
-                    .unwrap_or_else(|| "Bat --".into());
-                let bat_w = match s.battery.discharge_watts_x100 {
-                    Some(w) if w > 0 => format!("+{:.1}W", w as f32 / 100.0),
-                    Some(w) if w < 0 => format!("-{:.1}W", (-w) as f32 / 100.0),
-                    _ => if s.battery.ac_online { "AC" } else { "DC" }.into(),
-                };
-                draw_text(
-                    rt,
-                    brush,
-                    &shared.text.small,
-                    RectF::new(x, row1_y, 52.0 * scale, 18.0 * scale).d2d(),
-                    &bat_pct,
-                    text_col,
-                );
-                if !blocks.inline {
+                if blocks.battery {
+                    let bat_pct = s
+                        .battery
+                        .percent
+                        .map(|p| format!("Bat {p}%"))
+                        .unwrap_or_else(|| "Bat --".into());
+                    let bat_w = match s.battery.discharge_watts_x100 {
+                        Some(w) if w > 0 => format!("+{:.1}W", w as f32 / 100.0),
+                        Some(w) if w < 0 => format!("-{:.1}W", (-w) as f32 / 100.0),
+                        _ => if s.battery.ac_online { "AC" } else { "DC" }.into(),
+                    };
                     draw_text(
                         rt,
                         brush,
-                        &shared.text.small,
-                        RectF::new(x, row2_y, 52.0 * scale, 18.0 * scale).d2d(),
+                        &text_styles.small,
+                        RectF::new(x, row1_y, 60.0 * scale, 18.0 * scale).d2d(),
+                        &bat_pct,
+                        text_col,
+                    );
+                    draw_text(
+                        rt,
+                        brush,
+                        &text_styles.small,
+                        RectF::new(x, row2_y, 60.0 * scale, 18.0 * scale).d2d(),
                         &bat_w,
                         muted_col,
                     );
                 }
+            } else {
+                draw_text(
+                    rt,
+                    brush,
+                    &text_styles.small,
+                    RectF::new(x, row1_y, 120.0 * scale, 18.0 * scale).d2d(),
+                    "Reading sensors...",
+                    muted_col,
+                );
             }
-        } else {
-            draw_text(
-                rt,
-                brush,
-                &shared.text.small,
-                RectF::new(x, row1_y, 120.0 * scale, 18.0 * scale).d2d(),
-                "Reading sensors...",
-                muted_col,
-            );
         }
 
         if unsafe { rt.EndDraw(None, None) }.is_err() {
@@ -1019,15 +1255,37 @@ unsafe extern "system" fn overlay_wndproc(
         }
         WM_TIMER => {
             if wparam.0 == IDT_OVERLAY {
-                let (visible, auto_hidden) = {
+                let (visible, auto_hidden, px_w, px_h, need_resize) = {
                     let mut st = state.borrow_mut();
+                    let was_inline = st.blocks.inline;
                     if st.visible {
                         st.refresh_tick();
                     }
-                    (st.visible, st.auto_hidden)
+                    let (pw, ph) = st.compute_pixel_size();
+                    let mut rc = RECT::default();
+                    let resized = if unsafe { GetWindowRect(hwnd, &raw mut rc) }.is_ok() {
+                        (rc.right - rc.left) != pw || (rc.bottom - rc.top) != ph
+                    } else {
+                        was_inline
+                    };
+                    if resized || st.auto_hidden {
+                        st.canvas.drop_target();
+                    }
+                    (st.visible, st.auto_hidden, pw, ph, resized)
                 };
                 if visible {
                     unsafe {
+                        if need_resize && !auto_hidden {
+                            let _ = SetWindowPos(
+                                hwnd,
+                                Some(HWND_TOPMOST),
+                                0,
+                                0,
+                                px_w,
+                                px_h,
+                                SWP_NOACTIVATE | SWP_NOMOVE,
+                            );
+                        }
                         let _ = ShowWindow(
                             hwnd,
                             if auto_hidden {
@@ -1064,16 +1322,26 @@ unsafe extern "system" fn overlay_wndproc(
         }
         WM_MBUTTONDOWN => {
             if drag_keys_down() {
-                {
+                let (pw, ph) = {
                     let mut st = state.borrow_mut();
                     st.scale_pct = 100;
                     if let Ok(mut cfg) = AppConfig::global().lock() {
                         cfg.set_i64("overlay_scale", 100);
                         let _ = cfg.flush();
                     }
-                    st.resize_in_place();
-                }
+                    st.canvas.drop_target();
+                    st.compute_pixel_size()
+                };
                 unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        pw,
+                        ph,
+                        SWP_NOACTIVATE | SWP_NOMOVE,
+                    );
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             }
@@ -1136,10 +1404,11 @@ unsafe extern "system" fn overlay_wndproc(
             unsafe {
                 let _ = GetCursorPos(&raw mut cursor);
             }
-            let was_dragging = {
+            let (was_dragging, resize_dims) = {
                 let mut st = state.borrow_mut();
                 let was = st.dragging;
                 st.dragging = false;
+                let mut dims = None;
                 if was {
                     let clicked = (cursor.x - st.drag_cursor_start.x).abs() <= 4
                         && (cursor.y - st.drag_cursor_start.y).abs() <= 4;
@@ -1151,7 +1420,8 @@ unsafe extern "system" fn overlay_wndproc(
                             let _ = cfg.flush();
                         }
                         st.blocks = OverlayBlocks::load(st.mode);
-                        st.resize_in_place();
+                        st.canvas.drop_target();
+                        dims = Some(st.compute_pixel_size());
                     } else {
                         let mut rc = RECT::default();
                         unsafe {
@@ -1164,11 +1434,22 @@ unsafe extern "system" fn overlay_wndproc(
                         }
                     }
                 }
-                was
+                (was, dims)
             };
             if was_dragging {
                 unsafe {
                     let _ = ReleaseCapture();
+                    if let Some((pw, ph)) = resize_dims {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            Some(HWND_TOPMOST),
+                            0,
+                            0,
+                            pw,
+                            ph,
+                            SWP_NOACTIVATE | SWP_NOMOVE,
+                        );
+                    }
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             }
@@ -1176,7 +1457,7 @@ unsafe extern "system" fn overlay_wndproc(
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
-            {
+            let (pw, ph) = {
                 let mut st = state.borrow_mut();
                 let step = if delta > 0 { 10 } else { -10 };
                 st.scale_pct = (st.scale_pct + step).clamp(50, 180);
@@ -1184,10 +1465,26 @@ unsafe extern "system" fn overlay_wndproc(
                     cfg.set_i64("overlay_scale", st.scale_pct);
                     let _ = cfg.flush();
                 }
-                st.resize_in_place();
-            }
+                st.canvas.drop_target();
+                st.compute_pixel_size()
+            };
             unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    pw,
+                    ph,
+                    SWP_NOACTIVATE | SWP_NOMOVE,
+                );
                 let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED_MSG => {
+            if let Ok(mut st) = state.try_borrow_mut() {
+                st.dragging = false;
             }
             LRESULT(0)
         }
@@ -1222,10 +1519,17 @@ mod tests {
             labels: false,
             inline: false,
         };
-        let (w1, h1) = overlay_dip_size(blocks, 100);
-        let (w2, h2) = overlay_dip_size(blocks, 150);
+        let (w1, h1) = overlay_dip_size(blocks, 100, None, 0.0);
+        let (w2, h2) = overlay_dip_size(blocks, 150, None, 0.0);
         assert!(w1 > 300.0 && h1 == 54.0);
         assert_eq!((w2, h2), ((w1 * 1.5).round(), (h1 * 1.5).round()));
+
+        let inline = OverlayBlocks {
+            inline: true,
+            ..blocks
+        };
+        let (_, hi) = overlay_dip_size(inline, 100, None, 60.0);
+        assert_eq!(hi, 32.0);
     }
 
     #[test]

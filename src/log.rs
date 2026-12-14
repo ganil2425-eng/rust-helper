@@ -94,7 +94,10 @@ pub fn clear() {
     } else {
         None
     };
-    if let Some(path) = disk_path {
+    if let Some(path) = disk_path
+        && !is_reparse_point(&path)
+        && path.parent().is_some_and(|p| !is_reparse_point(p))
+    {
         let _ = fs::write(&path, "");
     }
 }

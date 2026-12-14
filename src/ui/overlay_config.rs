@@ -33,7 +33,8 @@ use crate::ui::theme::{current_theme, rgba, with_alpha};
 use crate::ui::widgets::{RectF, SliderItem, draw_slider};
 
 const CFG_W: f32 = 384.0;
-const CFG_H: f32 = 514.0;
+const CFG_H: f32 = 538.0;
+const WM_CAPTURECHANGED_MSG: u32 = 0x0215;
 
 const SCALE_STEPS: [i64; 14] = [
     50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180,
@@ -215,6 +216,23 @@ impl OverlayConfigWindow {
         }
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+
+    pub fn sync_and_redraw(&self) {
+        let visible = {
+            let mut st = self.state.borrow_mut();
+            if !st.visible {
+                return;
+            }
+            st.sync_from_config();
+            st.rebuild_layout();
+            true
+        };
+        if visible {
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
         }
     }
 
@@ -478,22 +496,26 @@ impl CfgState {
         ));
     }
 
-    fn apply_scale(&mut self, val: i64) {
+    fn apply_scale(&mut self, val: i64, flush: bool) {
         self.scale_pct = val.clamp(50, 180);
         if let Ok(mut cfg) = AppConfig::global().lock() {
             cfg.set_i64("overlay_scale", self.scale_pct);
-            let _ = cfg.flush();
+            if flush {
+                let _ = cfg.flush();
+            }
         }
         self.overlay.refresh_settings();
         self.rebuild_layout();
     }
 
-    fn apply_alpha_pct(&mut self, pct: i64) {
+    fn apply_alpha_pct(&mut self, pct: i64, flush: bool) {
         self.alpha_pct = pct.clamp(25, 100);
         let alpha = ((self.alpha_pct as f32 / 100.0) * 255.0).round() as i64;
         if let Ok(mut cfg) = AppConfig::global().lock() {
             cfg.set_i64("overlay_alpha", alpha.clamp(60, 255));
-            let _ = cfg.flush();
+            if flush {
+                let _ = cfg.flush();
+            }
         }
         self.overlay.refresh_settings();
         self.rebuild_layout();
@@ -652,7 +674,7 @@ fn paint_cfg(hwnd: HWND, state: &RefCell<CfgState>) {
             let is_hov = hovered == Some(btn.id);
             if btn.checkbox {
                 if is_hov {
-                    fill_round_rect(rt, brush, btn.rect.d2d(), 5.0, rgba(34, 42, 56, 1.0));
+                    fill_round_rect(rt, brush, btn.rect.d2d(), 5.0, with_alpha(btn.accent, 0.14));
                 }
                 let box_rc = RectF::new(btn.rect.left + 2.0, btn.rect.top + 2.5, 15.0, 15.0);
                 if btn.active {
@@ -689,7 +711,7 @@ fn paint_cfg(hwnd: HWND, state: &RefCell<CfgState>) {
             let fill = if btn.active {
                 with_alpha(btn.accent, if is_hov { 0.34 } else { 0.24 })
             } else if is_hov {
-                rgba(42, 50, 64, 1.0)
+                with_alpha(btn.accent, 0.14)
             } else {
                 theme.button_main
             };
@@ -723,12 +745,14 @@ fn paint_cfg(hwnd: HWND, state: &RefCell<CfgState>) {
             } else {
                 btn.rect
             };
-            let fmt = if btn.id == CfgAction::Close {
-                &shared.text.section
-            } else {
-                &shared.text.body_center
-            };
-            draw_text(rt, brush, fmt, tr.d2d(), &btn.label, theme.fore_main);
+            draw_text(
+                rt,
+                brush,
+                &shared.text.body_center,
+                tr.d2d(),
+                &btn.label,
+                theme.fore_main,
+            );
         }
 
         draw_slider(rt, brush, &theme, scale_slider, scale_val);
@@ -793,6 +817,7 @@ unsafe extern "system" fn cfg_wndproc(
             if let Ok(mut st) = state.try_borrow_mut() {
                 st.visible = false;
                 st.canvas.drop_target();
+                st.notify_parent();
             }
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
@@ -814,13 +839,13 @@ unsafe extern "system" fn cfg_wndproc(
                 if st.dragging_scale {
                     let v = st.scale_slider.value_from_x(dx);
                     if v != st.scale_pct {
-                        st.apply_scale(v);
+                        st.apply_scale(v, false);
                         changed = true;
                     }
                 } else if st.dragging_alpha {
                     let v = st.alpha_slider.value_from_x(dx);
                     if v != st.alpha_pct {
-                        st.apply_alpha_pct(v);
+                        st.apply_alpha_pct(v, false);
                         changed = true;
                     }
                 } else {
@@ -857,12 +882,12 @@ unsafe extern "system" fn cfg_wndproc(
                 if st.scale_slider.rect.contains(dx, dy) {
                     st.dragging_scale = true;
                     let v = st.scale_slider.value_from_x(dx);
-                    st.apply_scale(v);
+                    st.apply_scale(v, true);
                     true
                 } else if st.alpha_slider.rect.contains(dx, dy) {
                     st.dragging_alpha = true;
                     let v = st.alpha_slider.value_from_x(dx);
-                    st.apply_alpha_pct(v);
+                    st.apply_alpha_pct(v, true);
                     true
                 } else {
                     false
@@ -885,8 +910,12 @@ unsafe extern "system" fn cfg_wndproc(
 
             match hit_btn {
                 Some(CfgAction::Close) => {
-                    state.borrow_mut().visible = false;
-                    state.borrow_mut().canvas.drop_target();
+                    {
+                        let mut st = state.borrow_mut();
+                        st.visible = false;
+                        st.canvas.drop_target();
+                        st.notify_parent();
+                    }
                     unsafe {
                         let _ = ShowWindow(hwnd, SW_HIDE);
                     }
@@ -989,8 +1018,22 @@ unsafe extern "system" fn cfg_wndproc(
                 w
             };
             if was {
+                if let Ok(mut cfg) = AppConfig::global().lock() {
+                    let _ = cfg.flush();
+                }
                 unsafe {
                     let _ = ReleaseCapture();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED_MSG => {
+            if let Ok(mut st) = state.try_borrow_mut() {
+                let was = st.dragging_scale || st.dragging_alpha;
+                st.dragging_scale = false;
+                st.dragging_alpha = false;
+                if was && let Ok(mut cfg) = AppConfig::global().lock() {
+                    let _ = cfg.flush();
                 }
             }
             LRESULT(0)

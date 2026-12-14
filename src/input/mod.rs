@@ -7,7 +7,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_LCONTROL, VK_LSHIFT, VK_LWIN, VK_MEDIA_PLAY_PAUSE, VK_O, VK_P, VK_S, VK_VOLUME_DOWN,
     VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SendMessageW};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetForegroundWindow, SendMessageW};
+use windows::core::w;
 
 use crate::config::AppConfig;
 use crate::log;
@@ -311,7 +312,13 @@ pub fn execute_key_action(action: KeyAction) -> InputOutcome {
 }
 
 fn toggle_mic_mute() {
-    let target = unsafe { GetForegroundWindow() };
+    let mut target = unsafe { GetForegroundWindow() };
+    if target.0.is_null() {
+        target = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.unwrap_or_default();
+    }
+    if target.0.is_null() {
+        return;
+    }
     let lparam = LPARAM((APPCOMMAND_MICROPHONE_VOLUME_MUTE << 16) as isize);
     unsafe {
         let _ = SendMessageW(

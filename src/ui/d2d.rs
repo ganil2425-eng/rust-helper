@@ -106,6 +106,66 @@ pub struct TextStyles {
     pub small_right: IDWriteTextFormat,
 }
 
+impl TextStyles {
+    pub fn build(dwrite: &IDWriteFactory, scale: f32) -> WinResult<Self> {
+        let s = scale.clamp(0.5, 2.5);
+        let title = create_text_format(
+            dwrite,
+            (14.5 * s).max(8.0),
+            DWRITE_FONT_WEIGHT_BOLD,
+            true,
+            false,
+        )?;
+        let section = create_text_format(
+            dwrite,
+            (12.5 * s).max(7.0),
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            false,
+            false,
+        )?;
+        let body = create_text_format(
+            dwrite,
+            (12.0 * s).max(7.0),
+            DWRITE_FONT_WEIGHT_NORMAL,
+            false,
+            false,
+        )?;
+        let body_center = create_text_format(
+            dwrite,
+            (12.0 * s).max(7.0),
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            true,
+            true,
+        )?;
+        let small = create_text_format(
+            dwrite,
+            (11.0 * s).max(6.0),
+            DWRITE_FONT_WEIGHT_NORMAL,
+            false,
+            false,
+        )?;
+        let small_right = create_text_format(
+            dwrite,
+            (11.0 * s).max(6.0),
+            DWRITE_FONT_WEIGHT_NORMAL,
+            false,
+            false,
+        )?;
+        unsafe {
+            small_right.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+            small_right.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        }
+        Ok(Self {
+            title,
+            section,
+            body,
+            body_center,
+            small,
+            small_right,
+        })
+    }
+}
+
 pub struct D2dShared {
     pub d2d: ID2D1Factory,
     pub dwrite: IDWriteFactory,
@@ -117,33 +177,13 @@ impl D2dShared {
         let d2d: ID2D1Factory =
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        let text = TextStyles::build(&dwrite, 1.0)?;
 
-        let title = create_text_format(&dwrite, 14.5, DWRITE_FONT_WEIGHT_BOLD, true, false)?;
-        let section =
-            create_text_format(&dwrite, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, false)?;
-        let body = create_text_format(&dwrite, 12.0, DWRITE_FONT_WEIGHT_NORMAL, false, false)?;
-        let body_center =
-            create_text_format(&dwrite, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, true, true)?;
-        let small = create_text_format(&dwrite, 11.0, DWRITE_FONT_WEIGHT_NORMAL, false, false)?;
-        let small_right =
-            create_text_format(&dwrite, 11.0, DWRITE_FONT_WEIGHT_NORMAL, false, false)?;
-        unsafe {
-            small_right.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
-            small_right.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-        }
+        Ok(Self { d2d, dwrite, text })
+    }
 
-        Ok(Self {
-            d2d,
-            dwrite,
-            text: TextStyles {
-                title,
-                section,
-                body,
-                body_center,
-                small,
-                small_right,
-            },
-        })
+    pub fn build_scaled_styles(&self, scale: f32) -> WinResult<TextStyles> {
+        TextStyles::build(&self.dwrite, scale)
     }
 }
 

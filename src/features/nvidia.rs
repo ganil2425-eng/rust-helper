@@ -14,7 +14,9 @@ use crate::log;
 use crate::platform::win32;
 
 const NVML_SUCCESS: i32 = 0;
+const NVML_ERROR_UNINITIALIZED: i32 = 1;
 const NVML_ERROR_INSUFFICIENT_SIZE: i32 = 7;
+const NVML_ERROR_GPU_IS_LOST: i32 = 15;
 const NVML_TEMPERATURE_GPU: u32 = 0;
 
 #[repr(C)]
@@ -105,12 +107,19 @@ impl SystemNvml {
         }
     }
 
-    fn with_api<R>(&self, f: impl FnOnce(&NvmlApi) -> R) -> Option<R> {
+    fn with_api<R>(&self, f: impl FnOnce(&NvmlApi) -> (R, bool)) -> Option<R> {
         let mut guard = self.inner.lock().ok()?;
         if guard.is_none() {
             *guard = load_nvml_api();
         }
-        guard.as_ref().map(f)
+        let (res, reset) = {
+            let api = guard.as_ref()?;
+            f(api)
+        };
+        if reset {
+            *guard = None;
+        }
+        Some(res)
     }
 }
 
@@ -119,10 +128,12 @@ impl NvmlBackend for SystemNvml {
         self.with_api(|api| {
             let mut snap = NvmlSnapshot::default();
             let mut temp = 0u32;
-            if unsafe { (api.get_temp)(api.device, NVML_TEMPERATURE_GPU, &raw mut temp) }
-                == NVML_SUCCESS
-                && temp < 125
-            {
+            let temp_rc =
+                unsafe { (api.get_temp)(api.device, NVML_TEMPERATURE_GPU, &raw mut temp) };
+            if matches!(temp_rc, NVML_ERROR_UNINITIALIZED | NVML_ERROR_GPU_IS_LOST) {
+                return (snap, true);
+            }
+            if temp_rc == NVML_SUCCESS && temp < 125 {
                 snap.temp_c = Some(temp as i32);
             }
 
@@ -149,16 +160,18 @@ impl NvmlBackend for SystemNvml {
                 }
             }
 
-            snap
+            (snap, false)
         })
     }
 
     fn set_locked_clocks(&self, min_mhz: u32, max_mhz: u32) -> bool {
         self.with_api(|api| {
             let Some(set_fn) = api.set_clocks else {
-                return false;
+                return (false, false);
             };
-            unsafe { set_fn(api.device, min_mhz, max_mhz) == NVML_SUCCESS }
+            let rc = unsafe { set_fn(api.device, min_mhz, max_mhz) };
+            let lost = matches!(rc, NVML_ERROR_UNINITIALIZED | NVML_ERROR_GPU_IS_LOST);
+            (rc == NVML_SUCCESS, lost)
         })
         .unwrap_or(false)
     }
@@ -166,9 +179,11 @@ impl NvmlBackend for SystemNvml {
     fn reset_locked_clocks(&self) -> bool {
         self.with_api(|api| {
             let Some(reset_fn) = api.reset_clocks else {
-                return false;
+                return (false, false);
             };
-            unsafe { reset_fn(api.device) == NVML_SUCCESS }
+            let rc = unsafe { reset_fn(api.device) };
+            let lost = matches!(rc, NVML_ERROR_UNINITIALIZED | NVML_ERROR_GPU_IS_LOST);
+            (rc == NVML_SUCCESS, lost)
         })
         .unwrap_or(false)
     }
@@ -176,7 +191,7 @@ impl NvmlBackend for SystemNvml {
     fn running_gpu_pids(&self) -> Vec<u32> {
         self.with_api(|api| {
             let Some(get_procs) = api.get_procs else {
-                return Vec::new();
+                return (Vec::new(), false);
             };
             let mut count = 32u32;
             let mut buf = vec![NvmlProcessInfo::default(); count as usize];
@@ -185,11 +200,14 @@ impl NvmlBackend for SystemNvml {
                 buf.resize(count as usize, NvmlProcessInfo::default());
                 rc = unsafe { get_procs(api.device, &raw mut count, buf.as_mut_ptr()) };
             }
+            if matches!(rc, NVML_ERROR_UNINITIALIZED | NVML_ERROR_GPU_IS_LOST) {
+                return (Vec::new(), true);
+            }
             if rc != NVML_SUCCESS {
-                return Vec::new();
+                return (Vec::new(), false);
             }
             buf.truncate(count as usize);
-            buf.into_iter().map(|p| p.pid).collect()
+            (buf.into_iter().map(|p| p.pid).collect(), false)
         })
         .unwrap_or_default()
     }
@@ -217,8 +235,10 @@ fn load_trusted_nvml_module() -> Option<HMODULE> {
     let pf = std::env::var_os("ProgramFiles")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
-    let nvsmi = pf.join("NVIDIA Corporation").join("NVSMI").join("nvml.dll");
-    if !nvsmi.is_file() {
+    let nvsmi_dir = pf.join("NVIDIA Corporation").join("NVSMI");
+    let nvsmi = nvsmi_dir.join("nvml.dll");
+    if !win32::is_admin_owned_dir(&nvsmi_dir) || !nvsmi.is_file() || win32::is_reparse_point(&nvsmi)
+    {
         return None;
     }
 

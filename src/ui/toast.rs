@@ -145,7 +145,7 @@ impl ToastWindow {
                 SWP_NOACTIVATE,
             );
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            let _ = SetTimer(Some(self.hwnd), IDT_TOAST_TICK, 16, None);
+            let _ = SetTimer(Some(self.hwnd), IDT_TOAST_TICK, 120, None);
         }
         invalidate_toast(self.hwnd, &self.state);
     }
@@ -161,7 +161,10 @@ impl Drop for ToastWindow {
 }
 
 fn invalidate_toast(hwnd: HWND, state: &RefCell<ToastState>) {
-    let mut st = state.borrow_mut();
+    let Ok(mut st) = state.try_borrow_mut() else {
+        let _ = unsafe { ValidateRect(Some(hwnd), None) };
+        return;
+    };
     let theme = current_theme();
     let shared = Rc::clone(&st.shared);
     let text = st.text.clone();
@@ -254,6 +257,7 @@ unsafe extern "system" fn toast_wndproc(
                 let fade = 1.0 - (elapsed - TOAST_HOLD_MS) as f32 / TOAST_FADE_MS as f32;
                 let alpha = (fade.clamp(0.0, 1.0) * 235.0) as u8;
                 unsafe {
+                    let _ = SetTimer(Some(hwnd), IDT_TOAST_TICK, 16, None);
                     let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
                 }
             }

@@ -82,8 +82,10 @@ pub fn decode_power_broadcast(wparam: usize, lparam: isize) -> Option<PowerEvent
                 u32::from_le(unsafe {
                     std::ptr::read_unaligned(setting.Data.as_ptr().cast::<u32>())
                 })
-            } else {
+            } else if setting.DataLength >= 1 {
                 u32::from(setting.Data[0])
+            } else {
+                return None;
             };
             decode_setting_guid(setting.PowerSetting, data)
         }
