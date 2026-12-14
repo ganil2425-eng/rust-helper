@@ -166,8 +166,16 @@ mod tests {
         worker.wait_idle();
 
         let recorded = mock.recorded_devs();
-        assert!(!recorded.is_empty());
-        assert_eq!(recorded.last().unwrap().0, PERFORMANCE_MODE);
-        assert_eq!(recorded.last().unwrap().1, 1u32.to_le_bytes().to_vec());
+        let perf_calls: Vec<_> = recorded
+            .iter()
+            .filter(|(id, _)| *id == PERFORMANCE_MODE)
+            .map(|(_, data)| data.clone())
+            .collect();
+        assert_eq!(perf_calls.last(), Some(&1u32.to_le_bytes().to_vec()));
+        let gpu_boost_calls = recorded
+            .iter()
+            .filter(|(id, _)| *id == crate::acpi::constants::PPT_GPU_C0)
+            .count();
+        assert_eq!(gpu_boost_calls, 1);
     }
 }
