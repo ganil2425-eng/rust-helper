@@ -26,6 +26,12 @@ use crate::worker::cancellable_sleep_ms;
 pub static GUID_CPU_SUBGROUP: GUID = GUID::from_u128(0x54533251_82be_4824_96c1_47b60b740d00);
 // BE337238-0D82-4146-A960-4F3749D470C7
 pub static GUID_CPU_BOOST: GUID = GUID::from_u128(0xbe337238_0d82_4146_a960_4f3749d470c7);
+static GUID_SUB_PCIEXPRESS: GUID = GUID::from_u128(0x501a4d13_42af_4429_9fd1_a8218c268e20);
+static GUID_PCI_EXPRESS_ASPM: GUID = GUID::from_u128(0xee12f906_d277_404b_b6da_e5fa1a576df5);
+static GUID_SUB_NONE: GUID = GUID::from_u128(0xfea3413e_7e05_4911_9a71_700331f1c294);
+static GUID_CONNECTIVITY_IN_STANDBY: GUID = GUID::from_u128(0xf15576e8_98b7_4186_b944_eafa664402d9);
+static GUID_SLEEP_SUBGROUP: GUID = GUID::from_u128(0x238c9fa8_0aad_41ed_83f4_97be242c8f20);
+static GUID_HIBERNATE_IDLE: GUID = GUID::from_u128(0x9d7815a6_7ee4_497e_8888_515a05f02364);
 
 // Windows Power Plans
 pub const PLAN_BALANCED: GUID = GUID::from_u128(0x381b4222_f694_41f0_9685_ff5bb260df2e);
@@ -229,6 +235,114 @@ pub fn set_power_overlay(mode: i32) {
     }
 }
 
+pub fn get_aspm() -> i32 {
+    let Some(scheme) = get_active_scheme() else {
+        return -1;
+    };
+    let mut val = 0u32;
+    let rc = unsafe {
+        PowerReadACValueIndex(
+            None,
+            Some(&raw const scheme),
+            Some(&raw const GUID_SUB_PCIEXPRESS),
+            Some(&raw const GUID_PCI_EXPRESS_ASPM),
+            &raw mut val,
+        )
+    };
+    if rc == ERROR_SUCCESS { val as i32 } else { -1 }
+}
+
+pub fn set_aspm(status: u32) {
+    let Some(scheme) = get_active_scheme() else {
+        return;
+    };
+    if get_aspm() == status as i32 {
+        return;
+    }
+    let _ = unsafe {
+        PowerWriteACValueIndex(
+            None,
+            &raw const scheme,
+            Some(&raw const GUID_SUB_PCIEXPRESS),
+            Some(&raw const GUID_PCI_EXPRESS_ASPM),
+            status,
+        )
+    };
+    let _ = unsafe { PowerSetActiveScheme(None, Some(&raw const scheme)) };
+    log::write_line(&format!("PCIe AC ASPM -> {status}"));
+}
+
+pub fn set_balanced_aspm_if_enabled() {
+    let enabled = AppConfig::global()
+        .lock()
+        .map(|c| c.get_bool("aspm"))
+        .unwrap_or(false);
+    if enabled && get_active_scheme() == Some(PLAN_BALANCED) {
+        set_aspm(0);
+    }
+}
+
+pub fn set_connectivity_in_standby(ac: u32, dc: u32) {
+    let Some(scheme) = get_active_scheme() else {
+        return;
+    };
+    let _ = unsafe {
+        PowerWriteACValueIndex(
+            None,
+            &raw const scheme,
+            Some(&raw const GUID_SUB_NONE),
+            Some(&raw const GUID_CONNECTIVITY_IN_STANDBY),
+            ac,
+        )
+    };
+    let _ = unsafe {
+        PowerWriteDCValueIndex(
+            None,
+            &raw const scheme,
+            Some(&raw const GUID_SUB_NONE),
+            Some(&raw const GUID_CONNECTIVITY_IN_STANDBY),
+            dc,
+        )
+    };
+    let _ = unsafe { PowerSetActiveScheme(None, Some(&raw const scheme)) };
+    log::write_line(&format!("Modern Standby connectivity -> {ac}/{dc}"));
+}
+
+pub fn get_hibernate_after_mins() -> u32 {
+    let Some(scheme) = get_active_scheme() else {
+        return 0;
+    };
+    let mut seconds = 0u32;
+    let rc = unsafe {
+        PowerReadDCValueIndex(
+            None,
+            Some(&raw const scheme),
+            Some(&raw const GUID_SLEEP_SUBGROUP),
+            Some(&raw const GUID_HIBERNATE_IDLE),
+            &raw mut seconds,
+        )
+    };
+    if rc == 0 { seconds / 60 } else { 0 }
+}
+
+pub fn set_hibernate_after_mins(minutes: u32) {
+    let Some(scheme) = get_active_scheme() else {
+        return;
+    };
+    let seconds = minutes.saturating_mul(60);
+    let _ = unsafe {
+        PowerWriteDCValueIndex(
+            None,
+            &raw const scheme,
+            Some(&raw const GUID_SLEEP_SUBGROUP),
+            Some(&raw const GUID_HIBERNATE_IDLE),
+            seconds,
+        )
+    };
+    let _ = unsafe { PowerSetActiveScheme(None, Some(&raw const scheme)) };
+    log::write_line(&format!("Hibernate on battery -> {minutes} min"));
+}
+
 pub fn apply_power_limits(acpi: &dyn AcpiBackend, mode: i32) {
     let (pl1, pl2, apply_power, gpu_temp, gpu_boost) = {
         let Ok(cfg) = AppConfig::global().lock() else {
@@ -278,6 +392,7 @@ pub fn apply_performance_mode(
     }
 
     set_power_overlay(mode);
+    set_balanced_aspm_if_enabled();
 
     let boost = AppConfig::global()
         .lock()

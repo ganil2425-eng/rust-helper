@@ -26,6 +26,7 @@ pub enum HwCommand {
     StopGpuApps,
     SetTufBrightness { level: u8 },
     ApplyTufRgb,
+    ApplyTufPowerFlags,
     Ping(Sender<()>),
     Shutdown,
 }
@@ -113,6 +114,9 @@ impl HardwareWorker {
                         }
                         HwCommand::ApplyTufRgb => {
                             keyboard::apply_rgb_from_config(acpi.as_ref());
+                        }
+                        HwCommand::ApplyTufPowerFlags => {
+                            keyboard::apply_power_flags_from_config(acpi.as_ref());
                         }
                     }
                 }

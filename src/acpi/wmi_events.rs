@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::thread::{self, JoinHandle};
 
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
     CoSetProxyBlanket, CoUninitialize, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
@@ -15,6 +16,7 @@ use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY,
     WBEM_GENERIC_FLAG_TYPE, WbemLocator,
 };
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::{BSTR, w};
 
 use crate::log;
@@ -60,7 +62,27 @@ impl WmiEventWatcher {
         let stop_flag = Arc::clone(&stop);
         let handle = thread::Builder::new()
             .name("wmi-events".to_string())
-            .spawn(move || run_wmi_loop(&stop_flag, &tx))
+            .spawn(move || {
+                run_wmi_loop(&stop_flag, &|code| {
+                    let _ = tx.send(code);
+                })
+            })
+            .ok();
+        Self { stop, handle }
+    }
+
+    pub fn spawn_to_hwnd(hwnd: HWND, msg_id: u32) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let raw_hwnd = hwnd.0 as usize;
+        let handle = thread::Builder::new()
+            .name("wmi-events".to_string())
+            .spawn(move || {
+                let target = HWND(raw_hwnd as *mut core::ffi::c_void);
+                run_wmi_loop(&stop_flag, &|code| unsafe {
+                    let _ = PostMessageW(Some(target), msg_id, WPARAM(code as usize), LPARAM(0));
+                });
+            })
             .ok();
         Self { stop, handle }
     }
@@ -75,7 +97,7 @@ impl Drop for WmiEventWatcher {
     }
 }
 
-fn run_wmi_loop(stop: &AtomicBool, tx: &Sender<i32>) {
+fn run_wmi_loop(stop: &AtomicBool, on_event: &dyn Fn(i32)) {
     let _com = MtaComGuard::init();
 
     let Ok(locator) =
@@ -141,7 +163,7 @@ fn run_wmi_loop(stop: &AtomicBool, tx: &Sender<i32>) {
             continue;
         }
         if let Some(code) = objs[0].take().as_ref().and_then(extract_event_id) {
-            let _ = tx.send(code);
+            on_event(code);
         }
     }
 }

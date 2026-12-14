@@ -68,6 +68,7 @@ pub enum ActionId {
     OpenExtra,
     BatteryFullOnce,
     ToggleStartup,
+    ToggleFnLock,
     OpenOverlay,
     QuitApp,
 }
@@ -93,6 +94,7 @@ impl ActionId {
             Self::OpenExtra => "open_extra",
             Self::BatteryFullOnce => "bat_full",
             Self::ToggleStartup => "startup",
+            Self::ToggleFnLock => "fn_lock",
             Self::OpenOverlay => "overlay",
             Self::QuitApp => "quit",
         }

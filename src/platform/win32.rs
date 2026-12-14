@@ -227,6 +227,25 @@ pub fn shell_open_url(url: &str) {
     }
 }
 
+pub fn run_elevated_self(arg: &str) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let exe_w = to_wide_null(&exe.to_string_lossy());
+    let arg_w = to_wide_null(arg);
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            w!("runas"),
+            PCWSTR(exe_w.as_ptr()),
+            PCWSTR(arg_w.as_ptr()),
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    (res.0 as isize) > 32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -23,21 +23,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     SystemParametersInfoW, TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCCREATE, WM_NCLBUTTONDOWN, WM_PAINT, WM_POWERBROADCAST, WM_QUIT,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCLBUTTONDOWN, WM_PAINT, WM_POWERBROADCAST,
+    WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
 
 use crate::acpi::AcpiBackend;
 use crate::acpi::constants::{FX506HF_FAN_MAX_CPU, FX506HF_FAN_MAX_GPU};
+use crate::acpi::wmi_events::WmiEventWatcher;
 use crate::config::AppConfig;
 use crate::features::gpu::{self, GpuMode};
-use crate::features::keyboard::{AuraMode, AuraSpeed};
+use crate::features::keyboard::{AuraMode, AuraSpeed, KeyboardIdleTracker};
 use crate::features::nvidia::NvmlBackend;
 use crate::features::sensors::{self, CpuUsageTracker, SensorSnapshot};
 use crate::features::{battery, clamshell, display, modes};
+use crate::input::{self, InputOutcome, KeyAction, WmiDispatch};
 use crate::log;
 use crate::platform::power_events::{
     PowerEvent, PowerSource, PowerWatcher, decode_power_broadcast,
@@ -48,6 +50,7 @@ use crate::ui::color_picker;
 use crate::ui::d2d::{
     AnimationEngine, D2dShared, HwndCanvas, draw_round_rect, draw_text, fill_round_rect,
 };
+use crate::ui::extra_window::ExtraWindow;
 use crate::ui::power_window::{PowerWindow, WM_APP_SYNC_FROM_CHILD};
 use crate::ui::theme::{current_theme, rgba};
 use crate::ui::toast::ToastWindow;
@@ -58,12 +61,12 @@ use crate::ui::tray::{
 use crate::ui::widgets::{ActionId, ButtonItem, RectF, SliderItem, draw_button, draw_slider};
 use crate::worker::{HardwareWorker, HwCommand};
 
-#[allow(dead_code)] // Connected to WmiEventWatcher in Phase 6
 pub const WM_APP_WMI_EVENT: u32 = WM_APP + 10;
 
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const IDT_SENSOR: usize = 101;
 const IDT_ANIM: usize = 102;
+const IDT_IDLE: usize = 103;
 
 const CARD_DIP_W: f32 = 420.0;
 const CARD_DIP_H: f32 = 578.0;
@@ -92,7 +95,10 @@ struct MainState {
     tray: Option<TrayController>,
     toast: Option<ToastWindow>,
     power_win: Option<Rc<PowerWindow>>,
+    extra_win: Option<Rc<ExtraWindow>>,
     power_watcher: Option<PowerWatcher>,
+    _wmi_watcher: Option<WmiEventWatcher>,
+    idle_tracker: KeyboardIdleTracker,
     acpi: Arc<dyn AcpiBackend>,
     nvml: Arc<dyn NvmlBackend>,
     worker: HardwareWorker,
@@ -119,6 +125,7 @@ struct MainState {
     charge_limit: i64,
     charge_full: bool,
     startup_enabled: bool,
+    fn_lock: bool,
     show_usage: bool,
     topmost: bool,
     modal_open: bool,
@@ -147,6 +154,7 @@ impl MainState {
             self.kb_color = cfg.get_i64("aura_color", 0x00FF_FFFF) as u32;
             self.charge_limit = cfg.get_i64("charge_limit", 80);
             self.charge_full = cfg.get_bool("charge_full");
+            self.fn_lock = cfg.get_bool("fn_lock");
             self.show_usage = cfg.get_i64("show_usage", 1) != 0;
             self.topmost = cfg.get_bool("topmost");
         }
@@ -156,6 +164,22 @@ impl MainState {
         self.startup_enabled = startup_enabled;
         self.refresh_sensors();
         self.rebuild_layout();
+    }
+
+    fn sync_idle_timer(&self) {
+        let active = AppConfig::global()
+            .lock()
+            .map(|c| {
+                c.get_i64("keyboard_timeout", 60) > 0 || c.get_i64("keyboard_ac_timeout", 0) > 0
+            })
+            .unwrap_or(false);
+        unsafe {
+            if active {
+                let _ = SetTimer(Some(self.hwnd), IDT_IDLE, 1000, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), IDT_IDLE);
+            }
+        }
     }
 
     fn refresh_sensors(&mut self) {
@@ -430,7 +454,7 @@ impl MainState {
         let foot_y = c5_y + c5_h + 12.0;
         self.buttons.push(ButtonItem {
             id: ActionId::ToggleStartup,
-            rect: RectF::new(pad, foot_y, 134.0, 30.0),
+            rect: RectF::new(pad, foot_y, 126.0, 30.0),
             label: if self.startup_enabled {
                 "✓ Run on Startup"
             } else {
@@ -444,7 +468,7 @@ impl MainState {
         });
         self.buttons.push(ButtonItem {
             id: ActionId::OpenOverlay,
-            rect: RectF::new(pad + 142.0, foot_y, 84.0, 30.0),
+            rect: RectF::new(pad + 132.0, foot_y, 70.0, 30.0),
             label: "Overlay".into(),
             subtitle: None,
             active: false,
@@ -452,8 +476,22 @@ impl MainState {
             swatch: None,
         });
         self.buttons.push(ButtonItem {
+            id: ActionId::ToggleFnLock,
+            rect: RectF::new(pad + 208.0, foot_y, 82.0, 30.0),
+            label: if self.fn_lock {
+                "✓ FN-Lock"
+            } else {
+                "FN-Lock"
+            }
+            .into(),
+            subtitle: None,
+            active: self.fn_lock,
+            accent: theme.accent_standard,
+            swatch: None,
+        });
+        self.buttons.push(ButtonItem {
             id: ActionId::QuitApp,
-            rect: RectF::new(CARD_DIP_W - pad - 80.0, foot_y, 80.0, 30.0),
+            rect: RectF::new(CARD_DIP_W - pad - 68.0, foot_y, 68.0, 30.0),
             label: "Quit".into(),
             subtitle: None,
             active: false,
@@ -666,12 +704,7 @@ impl MainState {
                     t.show(&format!("Speed: {}", AuraSpeed::from_i64(next).name()), 1);
                 }
             }
-            ActionId::KbColorPick => {}
-            ActionId::OpenExtra => {
-                if let Some(ref t) = self.toast {
-                    t.show("Extra Window (Phase 6)", 3);
-                }
-            }
+            ActionId::KbColorPick | ActionId::OpenExtra => {}
             ActionId::BatteryFullOnce => {
                 self.charge_full = !self.charge_full;
                 self.worker.send(HwCommand::ToggleChargeFull);
@@ -707,6 +740,24 @@ impl MainState {
                     t.show("Startup update failed", 2);
                 }
             }
+            ActionId::ToggleFnLock => {
+                self.fn_lock = !self.fn_lock;
+                if let Ok(mut cfg) = AppConfig::global().lock() {
+                    cfg.set_i64("fn_lock", i64::from(self.fn_lock));
+                    let _ = cfg.flush();
+                }
+                input::sync_hotkeys(self.hwnd);
+                if let Some(ref t) = self.toast {
+                    t.show(
+                        if self.fn_lock {
+                            "FN-Lock: On"
+                        } else {
+                            "FN-Lock: Off"
+                        },
+                        if self.fn_lock { 0 } else { 1 },
+                    );
+                }
+            }
             ActionId::OpenOverlay => {
                 if let Some(ref t) = self.toast {
                     t.show("Hardware Overlay (Phase 7)", 3);
@@ -716,6 +767,34 @@ impl MainState {
         self.rebuild_layout();
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn cycle_perf_mode(&mut self, now: u64) {
+        let next = match self.perf_mode {
+            0 => 1,
+            1 => 2,
+            _ => 0,
+        };
+        self.set_perf_mode(next, now);
+    }
+
+    fn step_kb_brightness(&mut self, delta: i8, now: u64) {
+        let next = (self.kb_brightness as i8 + delta).clamp(0, 3) as u8;
+        self.kb_brightness = next;
+        self.kb_slider.value = i64::from(next);
+        self.anim
+            .start("kb_slider", f32::from(next), f32::from(next), 0, now);
+        self.worker
+            .send(HwCommand::SetTufBrightness { level: next });
+        let label = match next {
+            0 => "Keyboard Off (0/3)",
+            1 => "Keyboard Low (1/3)",
+            2 => "Keyboard Med (2/3)",
+            _ => "Keyboard High (3/3)",
+        };
+        if let Some(ref t) = self.toast {
+            t.show(label, 1);
         }
     }
 
@@ -830,7 +909,10 @@ pub fn run_gui(
         tray: None,
         toast,
         power_win: None,
+        extra_win: None,
         power_watcher: None,
+        _wmi_watcher: None,
+        idle_tracker: KeyboardIdleTracker::new(),
         acpi,
         nvml,
         worker,
@@ -857,6 +939,7 @@ pub fn run_gui(
         charge_limit: 80,
         charge_full: false,
         startup_enabled: false,
+        fn_lock: false,
         show_usage: true,
         topmost: false,
         modal_open: false,
@@ -917,8 +1000,13 @@ pub fn run_gui(
         st.sync_from_hardware_and_config();
         let shared_c = Rc::clone(&st.shared);
         let max_hz = st.max_hz;
-        st.power_win = PowerWindow::create(hwnd, shared_c, &st.worker, max_hz).map(Rc::new);
+        st.power_win =
+            PowerWindow::create(hwnd, Rc::clone(&shared_c), &st.worker, max_hz).map(Rc::new);
+        st.extra_win = ExtraWindow::create(hwnd, shared_c, &st.worker).map(Rc::new);
+        st._wmi_watcher = Some(WmiEventWatcher::spawn_to_hwnd(hwnd, WM_APP_WMI_EVENT));
+        st.sync_idle_timer();
     }
+    input::sync_hotkeys(hwnd);
     if !start_minimized {
         show_popup(&state);
     }
@@ -936,6 +1024,7 @@ pub fn run_gui(
             st.worker.send(HwCommand::AutoGpuMode);
         }
         st.worker.send(HwCommand::ApplyTufRgb);
+        st.worker.send(HwCommand::ApplyTufPowerFlags);
         clamshell::update_lid_action_if_enabled();
     }
 
@@ -1016,9 +1105,10 @@ fn show_popup(state: &RefCell<MainState>) {
 }
 
 fn hide_popup(state: &RefCell<MainState>) {
-    let (hwnd, pwin) = {
+    let (hwnd, pwin, ewin) = {
         let mut st = state.borrow_mut();
         let pw = st.power_win.clone();
+        let ew = st.extra_win.clone();
         if !st.visible {
             return;
         }
@@ -1028,11 +1118,14 @@ fn hide_popup(state: &RefCell<MainState>) {
         st.hover_slider = false;
         st.hovered = None;
         st.canvas.drop_target();
-        (st.hwnd, pw)
+        (st.hwnd, pw, ew)
     };
 
     if let Some(pw) = pwin {
         pw.hide();
+    }
+    if let Some(ew) = ewin {
+        ew.hide();
     }
     unsafe {
         let _ = KillTimer(Some(hwnd), IDT_SENSOR);
@@ -1043,12 +1136,87 @@ fn hide_popup(state: &RefCell<MainState>) {
 }
 
 fn toggle_power_window(state: &RefCell<MainState>) {
-    let (hwnd, mode, pwin) = {
+    let (hwnd, mode, pwin, ewin) = {
         let st = state.borrow();
-        (st.hwnd, st.perf_mode, st.power_win.clone())
+        (
+            st.hwnd,
+            st.perf_mode,
+            st.power_win.clone(),
+            st.extra_win.clone(),
+        )
     };
+    if let Some(ew) = ewin {
+        ew.hide();
+    }
     if let Some(pw) = pwin {
         pw.toggle(hwnd, mode);
+    }
+}
+
+fn toggle_extra_window(state: &RefCell<MainState>) {
+    let (hwnd, pwin, ewin) = {
+        let st = state.borrow();
+        (st.hwnd, st.power_win.clone(), st.extra_win.clone())
+    };
+    if let Some(pw) = pwin {
+        pw.hide();
+    }
+    if let Some(ew) = ewin {
+        ew.toggle(hwnd);
+    }
+}
+
+fn handle_input_outcome(state: &RefCell<MainState>, outcome: InputOutcome) {
+    match outcome {
+        InputOutcome::None => {}
+        InputOutcome::ToggleApp => {
+            let visible = state.borrow().visible;
+            if visible {
+                hide_popup(state);
+            } else {
+                show_popup(state);
+            }
+        }
+        _ => {
+            let now = unsafe { GetTickCount64() };
+            let mut st = state.borrow_mut();
+            match outcome {
+                InputOutcome::None | InputOutcome::ToggleApp => {}
+                InputOutcome::CyclePerfMode => st.cycle_perf_mode(now),
+                InputOutcome::SilentMode => st.set_perf_mode(2, now),
+                InputOutcome::ToggleGpuEco => {
+                    let target = if st.gpu_mode == GpuMode::Eco {
+                        GpuMode::Standard
+                    } else {
+                        GpuMode::Eco
+                    };
+                    st.set_gpu_mode(target, false);
+                }
+                InputOutcome::ToggleScreenHz => {
+                    let hz = if st.screen_hz <= 60 { st.max_hz } else { 60 };
+                    st.set_screen_hz(hz);
+                }
+                InputOutcome::ToggleOverlay => {
+                    if let Some(ref t) = st.toast {
+                        t.show("Hardware Overlay (Phase 7)", 3);
+                    }
+                }
+                InputOutcome::CycleKbMode => st.execute_action(ActionId::KbModeCycle),
+                InputOutcome::KbBrightnessStep(delta) => st.step_kb_brightness(delta, now),
+                InputOutcome::Toast(msg) => {
+                    if let Some(ref t) = st.toast {
+                        t.show(msg, 1);
+                    }
+                }
+            }
+            st.rebuild_layout();
+            if st.visible {
+                let hwnd = st.hwnd;
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+        }
     }
 }
 
@@ -1202,8 +1370,8 @@ fn paint_main_window(hwnd: HWND, state: &RefCell<MainState>) {
         draw_text(
             rt,
             brush,
-            &shared.text.small,
-            RectF::new(244.0, CARD_DIP_H - 36.0, 80.0, 20.0).d2d(),
+            &shared.text.small_right,
+            RectF::new(296.0, 9.0, 80.0, 20.0).d2d(),
             concat!("v", env!("CARGO_PKG_VERSION")),
             theme.fore_muted,
         );
@@ -1429,6 +1597,8 @@ unsafe extern "system" fn main_wndproc(
                     pick_keyboard_color(state);
                 } else if action == ActionId::OpenPower {
                     toggle_power_window(state);
+                } else if action == ActionId::OpenExtra {
+                    toggle_extra_window(state);
                 } else {
                     state.borrow_mut().execute_action(action);
                 }
@@ -1500,6 +1670,10 @@ unsafe extern "system" fn main_wndproc(
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                 }
+            } else if wparam.0 == IDT_IDLE {
+                let mut st = state.borrow_mut();
+                let acpi = Arc::clone(&st.acpi);
+                st.idle_tracker.tick(acpi.as_ref());
             }
             LRESULT(0)
         }
@@ -1512,8 +1686,10 @@ unsafe extern "system" fn main_wndproc(
                         return LRESULT(0);
                     };
                     let power_open = st.power_win.as_ref().is_some_and(|p| p.is_visible());
+                    let extra_open = st.extra_win.as_ref().is_some_and(|e| e.is_visible());
                     if !st.modal_open
                         && !power_open
+                        && !extra_open
                         && st.visible
                         && !st.topmost
                         && now.saturating_sub(st.last_shown_ms) >= 250
@@ -1646,10 +1822,34 @@ unsafe extern "system" fn main_wndproc(
             }
             LRESULT(0)
         }
+        WM_HOTKEY => {
+            let outcome = input::dispatch_hotkey(wparam.0 as i32);
+            handle_input_outcome(state, outcome);
+            LRESULT(0)
+        }
+        WM_APP_WMI_EVENT => {
+            let code = wparam.0 as i32;
+            let outcome = match input::decode_wmi_event(code) {
+                WmiDispatch::Ignored => InputOutcome::None,
+                WmiDispatch::CyclePerfMode => InputOutcome::CyclePerfMode,
+                WmiDispatch::CycleKbMode => InputOutcome::CycleKbMode,
+                WmiDispatch::KbBrightnessStep(delta) => InputOutcome::KbBrightnessStep(delta),
+                WmiDispatch::KeyBind(slot_key) => {
+                    input::execute_key_action(KeyAction::for_slot(slot_key))
+                }
+                WmiDispatch::ToggleApp => InputOutcome::ToggleApp,
+                WmiDispatch::Toast(msg) => InputOutcome::Toast(msg),
+            };
+            handle_input_outcome(state, outcome);
+            LRESULT(0)
+        }
         WM_APP_SYNC_FROM_CHILD => {
             let mut st = state.borrow_mut();
             st.sync_from_hardware_and_config();
-            if let Some(ref t) = st.toast {
+            st.sync_idle_timer();
+            if wparam.0 == 0
+                && let Some(ref t) = st.toast
+            {
                 t.show("FX506HF Defaults Applied", 0);
             }
             unsafe {
@@ -1658,9 +1858,11 @@ unsafe extern "system" fn main_wndproc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            input::unregister_all_hotkeys(hwnd);
             unsafe {
                 let _ = KillTimer(Some(hwnd), IDT_SENSOR);
                 let _ = KillTimer(Some(hwnd), IDT_ANIM);
+                let _ = KillTimer(Some(hwnd), IDT_IDLE);
                 drop(Rc::from_raw(ptr));
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }

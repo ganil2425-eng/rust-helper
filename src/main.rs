@@ -3,6 +3,7 @@
 mod acpi;
 mod config;
 mod features;
+mod input;
 mod log;
 mod platform;
 mod ui;
@@ -10,7 +11,9 @@ mod worker;
 
 use std::sync::Arc;
 
-use acpi::constants::{BATTERY_LIMIT, DEVS_CPU_FAN_CURVE, GPU_ECO_ROG, TEMP_CPU, TEMP_GPU};
+use acpi::constants::{
+    BATTERY_LIMIT, DEVS_CPU_FAN_CURVE, GPU_ECO_ROG, PPT_GPU_C0, PPT_GPU_C2, TEMP_CPU, TEMP_GPU,
+};
 use acpi::{AcpiBackend, AtkAcpi, FanChannel};
 use config::AppConfig;
 use features::nvidia::{NvmlBackend, SystemNvml};
@@ -45,6 +48,20 @@ fn main() {
         run_diag();
         return;
     }
+
+    if args.iter().any(|a| a == "--services-stop") {
+        let stopped = platform::services::set_asus_services_enabled(false);
+        log::write_line(&format!("Stopped {stopped} ASUS services via CLI"));
+        return;
+    }
+
+    if args.iter().any(|a| a == "--services-start") {
+        let started = platform::services::set_asus_services_enabled(true);
+        log::write_line(&format!("Started {started} ASUS services via CLI"));
+        return;
+    }
+
+    log::configure_file_logging(true, Some(log::default_log_path()));
 
     let guard = match win32::try_acquire_single_instance() {
         InstanceState::Primary(guard) => guard,
@@ -161,5 +178,10 @@ fn run_diag() {
     println!(
         "Fan Curve Supported: {}",
         acpi.is_supported(DEVS_CPU_FAN_CURVE)
+    );
+    println!(
+        "GPU Dynamic Boost / Thermal Supported: {} / {}",
+        acpi.is_supported(PPT_GPU_C0),
+        acpi.is_supported(PPT_GPU_C2)
     );
 }

@@ -88,9 +88,31 @@ pub fn snapshot() -> Vec<String> {
 }
 
 pub fn clear() {
-    if let Ok(mut guard) = global_logger().lock() {
+    let disk_path = if let Ok(mut guard) = global_logger().lock() {
         guard.clear();
+        guard.file_log.then(|| guard.log_path.clone()).flatten()
+    } else {
+        None
+    };
+    if let Some(path) = disk_path {
+        let _ = fs::write(&path, "");
     }
+}
+
+pub fn default_log_path() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("RustHelper")
+        .join("log.txt")
+}
+
+pub fn current_log_path() -> PathBuf {
+    global_logger()
+        .lock()
+        .ok()
+        .and_then(|g| g.log_path.clone())
+        .unwrap_or_else(default_log_path)
 }
 
 pub fn configure_file_logging(enabled: bool, path: Option<PathBuf>) {
