@@ -1133,6 +1133,7 @@ pub fn run_gui(
         )
         .map(Rc::new);
         if let Some(ref ov_rc) = ov {
+            ov_rc.set_notify_hwnd(hwnd);
             st.overlay_cfg_win =
                 OverlayConfigWindow::create(hwnd, shared_c, Rc::clone(ov_rc)).map(Rc::new);
         }
@@ -1166,6 +1167,9 @@ pub fn run_gui(
         if st.gpu_auto {
             st.worker.send(HwCommand::AutoGpuMode);
         }
+        st.worker.send(HwCommand::SetTufBrightness {
+            level: st.kb_brightness,
+        });
         st.worker.send(HwCommand::ApplyTufRgb);
         st.worker.send(HwCommand::ApplyTufPowerFlags);
         clamshell::update_lid_action_if_enabled();
@@ -2218,6 +2222,9 @@ unsafe extern "system" fn main_wndproc(
                 _ => {}
             }
             st.rebuild_layout();
+            if let Some(ref ocfg) = st.overlay_cfg_win {
+                ocfg.sync_and_redraw();
+            }
             if st.visible {
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -2263,6 +2270,9 @@ unsafe extern "system" fn main_wndproc(
                 if let Some(ref t) = st.toast {
                     t.show("FX506HF Defaults Applied", 0);
                 }
+            }
+            if let Some(ref ocfg) = st.overlay_cfg_win {
+                ocfg.sync_and_redraw();
             }
             if st.visible {
                 unsafe {

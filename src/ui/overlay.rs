@@ -20,8 +20,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GWLP_USERDATA,
     GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL, KillTimer, LWA_ALPHA,
-    LoadCursorW, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor,
+    LoadCursorW, PostMessageW, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
     ShowWindow, SystemParametersInfoW, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_SETCURSOR, WM_SIZE,
@@ -39,6 +39,7 @@ use crate::ui::d2d::{
     D2dShared, HwndCanvas, TextStyles, draw_round_rect, draw_text, fill_round_rect,
 };
 use crate::ui::etw_fps::EtwFpsMonitor;
+use crate::ui::power_window::WM_APP_SYNC_FROM_CHILD;
 use crate::ui::theme::{rgba, with_alpha};
 use crate::ui::widgets::RectF;
 
@@ -310,6 +311,7 @@ pub fn overlay_dip_size(
 
 struct OverlayState {
     hwnd: HWND,
+    notify_hwnd: HWND,
     shared: Rc<D2dShared>,
     scaled_text: Option<(i64, TextStyles)>,
     canvas: HwndCanvas,
@@ -365,6 +367,7 @@ impl HardwareOverlay {
 
         let state = Rc::new(RefCell::new(OverlayState {
             hwnd: HWND::default(),
+            notify_hwnd: HWND::default(),
             shared,
             scaled_text: None,
             canvas: HwndCanvas::new(),
@@ -437,6 +440,10 @@ impl HardwareOverlay {
 
     pub fn is_visible(&self) -> bool {
         self.state.borrow().visible
+    }
+
+    pub fn set_notify_hwnd(&self, hwnd: HWND) {
+        self.state.borrow_mut().notify_hwnd = hwnd;
     }
 
     pub fn refresh_settings(&self) {
@@ -1322,7 +1329,7 @@ unsafe extern "system" fn overlay_wndproc(
         }
         WM_MBUTTONDOWN => {
             if drag_keys_down() {
-                let (pw, ph) = {
+                let (pw, ph, notify_target) = {
                     let mut st = state.borrow_mut();
                     st.scale_pct = 100;
                     if let Ok(mut cfg) = AppConfig::global().lock() {
@@ -1330,7 +1337,9 @@ unsafe extern "system" fn overlay_wndproc(
                         let _ = cfg.flush();
                     }
                     st.canvas.drop_target();
-                    st.compute_pixel_size()
+                    let (pw, ph) = st.compute_pixel_size();
+                    let notify = (!st.notify_hwnd.0.is_null()).then_some(st.notify_hwnd);
+                    (pw, ph, notify)
                 };
                 unsafe {
                     let _ = SetWindowPos(
@@ -1343,6 +1352,14 @@ unsafe extern "system" fn overlay_wndproc(
                         SWP_NOACTIVATE | SWP_NOMOVE,
                     );
                     let _ = InvalidateRect(Some(hwnd), None, false);
+                    if let Some(target) = notify_target {
+                        let _ = PostMessageW(
+                            Some(target),
+                            WM_APP_SYNC_FROM_CHILD,
+                            WPARAM(1),
+                            LPARAM(0),
+                        );
+                    }
                 }
             }
             LRESULT(0)
@@ -1404,11 +1421,12 @@ unsafe extern "system" fn overlay_wndproc(
             unsafe {
                 let _ = GetCursorPos(&raw mut cursor);
             }
-            let (was_dragging, resize_dims) = {
+            let (was_dragging, resize_dims, notify_target) = {
                 let mut st = state.borrow_mut();
                 let was = st.dragging;
                 st.dragging = false;
                 let mut dims = None;
+                let mut notify = None;
                 if was {
                     let clicked = (cursor.x - st.drag_cursor_start.x).abs() <= 4
                         && (cursor.y - st.drag_cursor_start.y).abs() <= 4;
@@ -1422,6 +1440,9 @@ unsafe extern "system" fn overlay_wndproc(
                         st.blocks = OverlayBlocks::load(st.mode);
                         st.canvas.drop_target();
                         dims = Some(st.compute_pixel_size());
+                        if !st.notify_hwnd.0.is_null() {
+                            notify = Some(st.notify_hwnd);
+                        }
                     } else {
                         let mut rc = RECT::default();
                         unsafe {
@@ -1434,7 +1455,7 @@ unsafe extern "system" fn overlay_wndproc(
                         }
                     }
                 }
-                (was, dims)
+                (was, dims, notify)
             };
             if was_dragging {
                 unsafe {
@@ -1451,13 +1472,21 @@ unsafe extern "system" fn overlay_wndproc(
                         );
                     }
                     let _ = InvalidateRect(Some(hwnd), None, false);
+                    if let Some(target) = notify_target {
+                        let _ = PostMessageW(
+                            Some(target),
+                            WM_APP_SYNC_FROM_CHILD,
+                            WPARAM(1),
+                            LPARAM(0),
+                        );
+                    }
                 }
             }
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
-            let (pw, ph) = {
+            let (pw, ph, notify_target) = {
                 let mut st = state.borrow_mut();
                 let step = if delta > 0 { 10 } else { -10 };
                 st.scale_pct = (st.scale_pct + step).clamp(50, 180);
@@ -1466,7 +1495,9 @@ unsafe extern "system" fn overlay_wndproc(
                     let _ = cfg.flush();
                 }
                 st.canvas.drop_target();
-                st.compute_pixel_size()
+                let (pw, ph) = st.compute_pixel_size();
+                let notify = (!st.notify_hwnd.0.is_null()).then_some(st.notify_hwnd);
+                (pw, ph, notify)
             };
             unsafe {
                 let _ = SetWindowPos(
@@ -1479,6 +1510,10 @@ unsafe extern "system" fn overlay_wndproc(
                     SWP_NOACTIVATE | SWP_NOMOVE,
                 );
                 let _ = InvalidateRect(Some(hwnd), None, false);
+                if let Some(target) = notify_target {
+                    let _ =
+                        PostMessageW(Some(target), WM_APP_SYNC_FROM_CHILD, WPARAM(1), LPARAM(0));
+                }
             }
             LRESULT(0)
         }

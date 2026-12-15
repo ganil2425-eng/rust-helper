@@ -22,11 +22,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
     GetMessageW, GetWindowLongPtrW, GetWindowRect, HTCAPTION, IDC_ARROW, IDC_HAND, LoadCursorW,
-    MSG, PostMessageW, RegisterClassExW, SW_SHOW, SWP_NOZORDER, SendMessageW, SetCursor,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_CLOSE,
-    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE,
-    WM_NCLBUTTONDOWN, WM_NULL, WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOW, SWP_NOZORDER, SendMessageW,
+    SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCCREATE, WM_NCLBUTTONDOWN, WM_NULL, WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
 
@@ -218,7 +218,17 @@ pub fn pick_color(
     }
 
     let mut msg = MSG::default();
-    while unsafe { GetMessageW(&raw mut msg, None, 0, 0) }.as_bool() {
+    loop {
+        let res = unsafe { GetMessageW(&raw mut msg, None, 0, 0) }.0;
+        if res == 0 {
+            unsafe {
+                PostQuitMessage(msg.wParam.0 as i32);
+            }
+            break;
+        }
+        if res < 0 {
+            break;
+        }
         unsafe {
             let _ = TranslateMessage(&raw const msg);
             DispatchMessageW(&raw const msg);
